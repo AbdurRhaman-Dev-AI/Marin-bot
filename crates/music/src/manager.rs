@@ -931,4 +931,61 @@ mod tests {
         assert_eq!(manager.active_session_count(), 0);
         assert_eq!(metrics.snapshot().active_voice_sessions, 0);
     }
+
+    #[tokio::test]
+    async fn long_running_ten_guild_soak_and_cleanup_test() {
+        let voice = Arc::new(MockVoiceBackend::new());
+        let metrics = Arc::new(BotMetrics::new("0.1.0-test"));
+        let manager = Arc::new(MusicManager::new(
+            voice,
+            Arc::clone(&metrics),
+            test_playback_config(false, 10, 100),
+            fast_policy(2),
+        ));
+
+        let mut tasks = Vec::new();
+        for g in 1_u64..=10 {
+            let mgr = Arc::clone(&manager);
+            tasks.push(tokio::spawn(async move {
+                let gid = GuildId::from(g);
+                mgr.join(gid, ChannelId::from(500 + g)).await.expect("join");
+                let batch: Vec<Track> = (0..25)
+                    .map(|i| {
+                        make_track(
+                            &format!("G{g}_T{i}"),
+                            &format!("https://example.com/{g}/{i}.mp3"),
+                            TrackSourceKind::DirectUrl,
+                            true,
+                        )
+                    })
+                    .collect();
+                let _ = mgr.enqueue_tracks(gid, batch).await.expect("batch");
+                for step in 0..25 {
+                    if step % 5 == 0 {
+                        let _ = mgr.pause(gid).await;
+                        let _ = mgr.resume(gid).await;
+                        let _ = mgr
+                            .set_volume(gid, u8::try_from(50 + step * 2).expect("vol"))
+                            .await;
+                    }
+                    let _ = mgr.advance_on_track_end(gid).await.expect("advance");
+                }
+                assert_eq!(
+                    mgr.snapshot(gid).await.expect("snap").state,
+                    PlaybackState::Idle
+                );
+            }));
+        }
+
+        for t in tasks {
+            t.await.expect("soak task");
+        }
+
+        let cleaned = manager
+            .cleanup_idle_sessions(Instant::now() + Duration::from_secs(30))
+            .await;
+        assert_eq!(cleaned, 10);
+        assert_eq!(manager.active_session_count(), 0);
+        assert_eq!(metrics.snapshot().active_voice_sessions, 0);
+    }
 }

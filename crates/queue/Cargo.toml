@@ -17,3 +17,7 @@ serde.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
+
+[[bench]]
+name = "queue_bench"
+harness = false

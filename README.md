@@ -57,7 +57,7 @@ Additional crates (`queue`, `providers`, `playlists`, `database`, `audio`, `musi
 - [x] **Milestone 7 — MongoDB Persistence & Saved Playlists:** `marin-database` (`mongodb 3.10.2` with `rustls/ring`, connection pooling, indexes, TTL history retention, versioned migrations + `InMemoryStore`) and `marin-playlists` (personal & server playlists with strict privacy/ownership checks).
 - [x] **Milestone 8 — Multi-Server Isolation:** Per-guild `MusicManager`, `VoteManager`, `CooldownManager`, settings, and tracked player messages verified under concurrent multi-guild stress tests.
 - [x] **Milestone 9 — Advanced Features (DJ, Vote Skip, Autoplay, Effects, 24/7):** All 27 slash commands & 7 buttons wired in unified `MarinApp` + Serenity handler, MongoDB fallback to in-memory, voice disconnect cleanup, periodic idle reaper, and self-contained `--demo` mode.
-- [ ] **Milestone 10 — Optimization & Benchmarks**
+- [x] **Milestone 10 — Optimization & Benchmarks:** Pure-Rust benchmarks for 1,000-track queue operations, URL/ISO-8601 parsing, and SSRF validation, plus 10-guild soak & cleanup verification.
 - [ ] **Milestone 11 — Production Preparation & Linux VPS Deployment**
 
 ## License
