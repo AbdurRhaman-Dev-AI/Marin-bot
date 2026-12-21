@@ -1919,6 +1919,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "marin-providers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "marin-audio",
+ "marin-common",
+ "marin-config",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

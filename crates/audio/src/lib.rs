@@ -8,5 +8,8 @@ pub mod voice;
 
 pub use filters::{apply_ffmpeg_filter_to_pcm, AudioFilterConfig, EqualizerBands};
 pub use fixture::generate_test_wav_bytes;
-pub use source::{clamp_volume_gain, probe_audio_duration_ms, AudioPipeline, PlayableSource};
+pub use source::{
+    build_streaming_http_client, clamp_volume_gain, probe_audio_duration_ms, AudioPipeline,
+    PlayableSource,
+};
 pub use voice::{MockVoiceBackend, ReconnectPolicy, SongbirdVoiceBackend, VoiceBackend};

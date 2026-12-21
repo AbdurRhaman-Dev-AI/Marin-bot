@@ -51,7 +51,7 @@ Additional crates (`queue`, `providers`, `playlists`, `database`, `audio`, `musi
 - [x] **Milestone 1 — Project Foundation:** Workspace, shared types, SSRF/secret security helpers, config validation, tracing, metrics, Axum health server, CLI `--check-config`, graceful shutdown.
 - [x] **Milestone 2 — Discord Foundation:** Serenity gateway client, minimal intents, slash command registry, permission checks, cooldown enforcement, EN/BN i18n foundation, safe ephemeral error embeds.
 - [x] **Milestone 3 — Music Engine:** Audio pipeline with Symphonia native decoding, optional FFmpeg filters (bass/treble/EQ/nightcore/slowed/normalize), Songbird DAVE/E2EE voice backend, bounded reconnect backoff, per-guild `MusicManager`, real WAV/FFmpeg tests, and multi-guild isolation tests.
-- [ ] **Milestone 4 — Main Play Command & Playlist Metadata Import**
+- [x] **Milestone 4 — Main Play Command & Playlist Metadata Import:** Modular `marin-providers` crate with URL/local path validator (SSRF & traversal protection), paginated YouTube Data API v3 metadata importer (with private/deleted tracking, progress events, truncation limits, and legal metadata-only separation), direct public audio URLs, permitted local audio library, Audius & Jamendo authorized catalogs, and full mock-server integration tests.
 - [ ] **Milestone 5 — Queue & Playback Controls**
 - [ ] **Milestone 6 — Interactive Discord Player UI**
 - [ ] **Milestone 7 — MongoDB Persistence**
