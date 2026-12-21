@@ -11,10 +11,19 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+chrono.workspace = true
 dashmap.workspace = true
+marin-audio.workspace = true
 marin-common.workspace = true
+marin-config.workspace = true
+marin-database.workspace = true
 marin-monitoring.workspace = true
+marin-music.workspace = true
+marin-playlists.workspace = true
+marin-providers.workspace = true
+marin-queue.workspace = true
 serenity.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

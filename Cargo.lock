@@ -2272,8 +2272,13 @@ dependencies = [
  "marin-commands",
  "marin-common",
  "marin-config",
+ "marin-database",
  "marin-monitoring",
  "marin-music",
+ "marin-playlists",
+ "marin-providers",
+ "reqwest",
+ "serde_json",
  "serenity",
  "songbird",
  "tokio",
@@ -2285,11 +2290,20 @@ dependencies = [
 name = "marin-commands"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "dashmap 6.2.1",
+ "marin-audio",
  "marin-common",
+ "marin-config",
+ "marin-database",
  "marin-monitoring",
+ "marin-music",
+ "marin-playlists",
+ "marin-providers",
+ "marin-queue",
  "serde_json",
  "serenity",
+ "tokio",
  "tracing",
 ]
 

@@ -53,10 +53,10 @@ Additional crates (`queue`, `providers`, `playlists`, `database`, `audio`, `musi
 - [x] **Milestone 3 — Music Engine:** Audio pipeline with Symphonia native decoding, optional FFmpeg filters (bass/treble/EQ/nightcore/slowed/normalize), Songbird DAVE/E2EE voice backend, bounded reconnect backoff, per-guild `MusicManager`, real WAV/FFmpeg tests, and multi-guild isolation tests.
 - [x] **Milestone 4 — Main Play Command & Playlist Metadata Import:** Modular `marin-providers` crate with URL/local path validator (SSRF & traversal protection), paginated YouTube Data API v3 metadata importer (with private/deleted tracking, progress events, truncation limits, and legal metadata-only separation), direct public audio URLs, permitted local audio library, Audius & Jamendo authorized catalogs, and full mock-server integration tests.
 - [x] **Milestone 5 — Queue & Playback Controls:** Bounded `marin-queue` crate (ordering, `playnext`, remove, clear, move, jump, Fisher-Yates shuffle, random pick, duplicate removal, pagination, history cap, repeat modes) integrated into `marin-music` with continuous playback and 20-task concurrent multi-guild stress tests.
-- [ ] **Milestone 6 — Interactive Discord Player UI**
+- [x] **Milestone 6 — Interactive Discord Player UI:** Branded Now Playing embeds, live button controls (`Previous`, `Pause`/`Resume`, `Skip`, `Stop`, `Shuffle`, `Repeat`, `Queue`), paginated queue embeds, and playlist import summaries.
 - [x] **Milestone 7 — MongoDB Persistence & Saved Playlists:** `marin-database` (`mongodb 3.10.2` with `rustls/ring`, connection pooling, indexes, TTL history retention, versioned migrations + `InMemoryStore`) and `marin-playlists` (personal & server playlists with strict privacy/ownership checks).
-- [ ] **Milestone 8 — Multi-Server Isolation**
-- [ ] **Milestone 9 — Advanced Features (DJ, Vote Skip, Autoplay, Effects, 24/7)**
+- [x] **Milestone 8 — Multi-Server Isolation:** Per-guild `MusicManager`, `VoteManager`, `CooldownManager`, settings, and tracked player messages verified under concurrent multi-guild stress tests.
+- [x] **Milestone 9 — Advanced Features (DJ, Vote Skip, Autoplay, Effects, 24/7):** All 27 slash commands & 7 buttons wired in unified `MarinApp` + Serenity handler, MongoDB fallback to in-memory, voice disconnect cleanup, periodic idle reaper, and self-contained `--demo` mode.
 - [ ] **Milestone 10 — Optimization & Benchmarks**
 - [ ] **Milestone 11 — Production Preparation & Linux VPS Deployment**
 

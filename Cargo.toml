@@ -68,4 +68,6 @@ marin-commands = { path = "crates/commands" }
 marin-audio = { path = "crates/audio" }
 marin-queue = { path = "crates/queue" }
 marin-music = { path = "crates/music" }
+marin-providers = { path = "crates/providers" }
 marin-database = { path = "crates/database" }
+marin-playlists = { path = "crates/playlists" }

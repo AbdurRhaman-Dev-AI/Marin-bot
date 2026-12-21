@@ -1,5 +1,6 @@
 //! MARIN BOT application entrypoint.
 
+mod demo;
 mod discord;
 
 use std::sync::Arc;
@@ -12,6 +13,10 @@ use tokio_util::sync::CancellationToken;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--demo") {
+        return demo::run_demo().await;
+    }
+
     let check_config_only = args.iter().any(|arg| arg == "--check-config");
 
     let config = AppConfig::from_env().context("failed to load configuration")?;
@@ -53,6 +58,25 @@ async fn main() -> anyhow::Result<()> {
 
     let (mut client, music_manager) =
         discord::build_discord_client(&config, Arc::clone(&metrics)).await?;
+
+    // Periodic idle-session cleanup task (cancelled gracefully on shutdown).
+    let cleanup_music = Arc::clone(&music_manager);
+    let cleanup_shutdown = shutdown.clone();
+    let cleanup_handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            tokio::select! {
+                () = cleanup_shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    let cleaned = cleanup_music.cleanup_idle_sessions(std::time::Instant::now()).await;
+                    if cleaned > 0 {
+                        tracing::info!(cleaned, "cleaned up idle guild voice sessions");
+                    }
+                }
+            }
+        }
+    });
+
     let shard_manager = Arc::clone(&client.shard_manager);
     let signal_shutdown = shutdown.clone();
     let signal_metrics = Arc::clone(&metrics);
@@ -75,6 +99,7 @@ async fn main() -> anyhow::Result<()> {
         return Err(err).context("Discord client failed");
     }
 
+    cleanup_handle.abort();
     signal_shutdown_complete(signal_handle, health_handle).await;
     tracing::info!("MARIN BOT stopped cleanly");
     Ok(())
