@@ -1,0 +1,19 @@
+[package]
+name = "marin-bot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+marin-config.workspace = true
+marin-monitoring.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
