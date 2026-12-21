@@ -6,6 +6,7 @@ members = [
     "crates/monitoring",
     "crates/commands",
     "crates/audio",
+    "crates/queue",
     "crates/music",
     "crates/providers",
     "crates/bot",
@@ -49,6 +50,7 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 async-trait = "0.1"
 dashmap = "6"
+rand = "0.8"
 serenity = { version = "0.12", default-features = false, features = ["builder", "cache", "client", "gateway", "http", "model", "rustls_backend", "voice"] }
 songbird = "0.6.1"
 symphonia = { version = "0.5", features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
@@ -60,4 +62,5 @@ marin-config = { path = "crates/config" }
 marin-monitoring = { path = "crates/monitoring" }
 marin-commands = { path = "crates/commands" }
 marin-audio = { path = "crates/audio" }
+marin-queue = { path = "crates/queue" }
 marin-music = { path = "crates/music" }

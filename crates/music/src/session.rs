@@ -2,8 +2,9 @@ use std::time::{Duration, Instant};
 
 use marin_audio::AudioFilterConfig;
 use marin_common::{ChannelId, GuildId, PlaybackState, RepeatMode, Track};
+use marin_queue::GuildQueue;
 
-/// Isolated playback state for a single Discord guild.
+/// Isolated playback state and bounded queue for a single Discord guild.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct GuildSession {
@@ -11,6 +12,7 @@ pub struct GuildSession {
     pub state: PlaybackState,
     pub voice_channel: Option<ChannelId>,
     pub current_track: Option<Track>,
+    pub queue: GuildQueue,
     pub volume: u8,
     pub repeat_mode: RepeatMode,
     pub shuffle: bool,
@@ -24,12 +26,13 @@ pub struct GuildSession {
 }
 
 impl GuildSession {
-    pub fn new(guild_id: GuildId, default_volume: u8) -> Self {
+    pub fn new(guild_id: GuildId, default_volume: u8, max_queue_size: usize) -> Self {
         Self {
             guild_id,
             state: PlaybackState::Idle,
             voice_channel: None,
             current_track: None,
+            queue: GuildQueue::new(max_queue_size),
             volume: default_volume.min(200),
             repeat_mode: RepeatMode::Off,
             shuffle: false,
@@ -66,6 +69,7 @@ impl GuildSession {
             return false;
         }
         matches!(self.state, PlaybackState::Idle | PlaybackState::Stopped)
+            && self.queue.is_empty()
             && now.saturating_duration_since(self.last_activity) >= idle_timeout
     }
 
@@ -75,6 +79,8 @@ impl GuildSession {
             state: self.state,
             voice_channel: self.voice_channel,
             current_track: self.current_track.clone(),
+            queue_len: self.queue.len(),
+            has_previous: self.queue.has_previous(),
             volume: self.volume,
             repeat_mode: self.repeat_mode,
             shuffle: self.shuffle,
@@ -95,6 +101,8 @@ pub struct SessionSnapshot {
     pub state: PlaybackState,
     pub voice_channel: Option<ChannelId>,
     pub current_track: Option<Track>,
+    pub queue_len: usize,
+    pub has_previous: bool,
     pub volume: u8,
     pub repeat_mode: RepeatMode,
     pub shuffle: bool,

@@ -3,5 +3,5 @@
 pub mod manager;
 pub mod session;
 
-pub use manager::MusicManager;
+pub use manager::{BatchEnqueueOutcome, EnqueueOutcome, MusicManager};
 pub use session::{GuildSession, SessionSnapshot};

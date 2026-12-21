@@ -16,6 +16,8 @@ marin-audio.workspace = true
 marin-common.workspace = true
 marin-config.workspace = true
 marin-monitoring.workspace = true
+marin-queue.workspace = true
+rand.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

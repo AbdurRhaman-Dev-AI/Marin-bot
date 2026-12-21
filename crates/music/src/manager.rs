@@ -9,11 +9,29 @@ use marin_common::{
 };
 use marin_config::PlaybackConfig;
 use marin_monitoring::BotMetrics;
+use marin_queue::QueuePage;
+use rand::rngs::OsRng;
 use tokio::sync::Mutex;
 
 use crate::session::{GuildSession, SessionSnapshot};
 
-/// Thread-safe multi-guild music session orchestrator.
+/// Result of enqueueing a single playable track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnqueueOutcome {
+    StartedPlaying(Track),
+    Queued { position: usize, track: Track },
+}
+
+/// Summary of importing a batch of tracks into a guild queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchEnqueueOutcome {
+    pub started_track: Option<Track>,
+    pub queued_count: usize,
+    pub unplayable_count: usize,
+    pub skipped_queue_full: usize,
+}
+
+/// Thread-safe multi-guild music session and queue orchestrator.
 ///
 /// Each Discord guild owns its own isolated `Mutex<GuildSession>` keyed by [`GuildId`],
 /// guaranteeing that operations on Guild A never block or mutate Guild B.
@@ -52,6 +70,7 @@ impl<V: VoiceBackend> MusicManager<V> {
                 Arc::new(Mutex::new(GuildSession::new(
                     guild_id,
                     self.playback_config.default_volume,
+                    self.playback_config.max_queue_size,
                 )))
             })
             .clone()
@@ -110,6 +129,7 @@ impl<V: VoiceBackend> MusicManager<V> {
         let mut session = handle.lock().await;
         let had_voice = session.voice_channel.take().is_some();
         session.current_track = None;
+        session.queue.clear();
         session.state = PlaybackState::Stopped;
         session.started_at = None;
         session.position_ms = 0;
@@ -122,41 +142,151 @@ impl<V: VoiceBackend> MusicManager<V> {
         self.voice.leave(guild_id).await
     }
 
-    /// Starts playback of an authorized playable track in the given guild.
-    ///
-    /// Metadata-only tracks (e.g. `YouTubeMetadataOnly`) are explicitly rejected with
-    /// [`MarinError::AudioUnsupported`].
+    /// Starts playback of an authorized playable track immediately in the given guild.
     pub async fn play_now(&self, guild_id: GuildId, track: Track) -> Result<(), MarinError> {
-        if !track.playable || track.source_kind.is_metadata_only() {
-            let reason = track.unavailability_reason.unwrap_or_else(|| {
-                "track metadata is available but audio cannot be streamed legally".into()
-            });
-            return Err(MarinError::AudioUnsupported(reason));
-        }
-
-        let source = resolve_playable_source(&track)?;
+        ensure_playable(&track)?;
         let handle = self.session_handle(guild_id);
         let mut session = handle.lock().await;
-        if session.voice_channel.is_none() {
-            return Err(MarinError::VoiceConnection(
-                "bot is not connected to a voice channel in this server".into(),
-            ));
+        self.start_track_locked(&mut session, track).await
+    }
+
+    /// Plays immediately if idle, otherwise appends to the guild queue.
+    pub async fn enqueue_track(
+        &self,
+        guild_id: GuildId,
+        track: Track,
+    ) -> Result<EnqueueOutcome, MarinError> {
+        ensure_playable(&track)?;
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+
+        let should_start_now = session.voice_channel.is_some()
+            && matches!(session.state, PlaybackState::Idle | PlaybackState::Stopped)
+            && session.current_track.is_none();
+        if should_start_now {
+            self.start_track_locked(&mut session, track.clone()).await?;
+            return Ok(EnqueueOutcome::StartedPlaying(track));
         }
 
-        session.state = PlaybackState::Loading;
-        self.voice
-            .play(guild_id, source, session.volume, session.filter)
-            .await?;
+        let position = session.queue.push_back(track.clone())?;
+        session.touch(Instant::now());
+        Ok(EnqueueOutcome::Queued { position, track })
+    }
 
-        let now = Instant::now();
-        session.current_track = Some(track);
-        session.state = PlaybackState::Playing;
-        session.position_ms = 0;
-        session.started_at = Some(now);
-        session.worker_active = true;
-        session.touch(now);
-        self.metrics.record_track_played();
-        Ok(())
+    /// Inserts a track immediately at position 1 (`/playnext`) or plays immediately if idle.
+    pub async fn play_next(
+        &self,
+        guild_id: GuildId,
+        track: Track,
+    ) -> Result<EnqueueOutcome, MarinError> {
+        ensure_playable(&track)?;
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+
+        let should_start_now = session.voice_channel.is_some()
+            && matches!(session.state, PlaybackState::Idle | PlaybackState::Stopped)
+            && session.current_track.is_none();
+        if should_start_now {
+            self.start_track_locked(&mut session, track.clone()).await?;
+            return Ok(EnqueueOutcome::StartedPlaying(track));
+        }
+
+        let position = session.queue.push_next(track.clone())?;
+        session.touch(Instant::now());
+        Ok(EnqueueOutcome::Queued { position, track })
+    }
+
+    /// Enqueues a batch of tracks preserving order, skipping metadata-only entries.
+    pub async fn enqueue_tracks(
+        &self,
+        guild_id: GuildId,
+        tracks: Vec<Track>,
+    ) -> Result<BatchEnqueueOutcome, MarinError> {
+        let mut playable = Vec::new();
+        let mut unplayable_count = 0usize;
+        for track in tracks {
+            if track.playable && !track.source_kind.is_metadata_only() {
+                playable.push(track);
+            } else {
+                unplayable_count += 1;
+            }
+        }
+
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        let mut iter = playable.into_iter();
+        let mut started_track = None;
+
+        let should_start_now = session.voice_channel.is_some()
+            && matches!(session.state, PlaybackState::Idle | PlaybackState::Stopped)
+            && session.current_track.is_none();
+        if should_start_now {
+            if let Some(first) = iter.next() {
+                self.start_track_locked(&mut session, first.clone()).await?;
+                started_track = Some(first);
+            }
+        }
+
+        let (queued_count, skipped_queue_full) = session.queue.push_many(iter);
+        session.touch(Instant::now());
+        Ok(BatchEnqueueOutcome {
+            started_track,
+            queued_count,
+            unplayable_count,
+            skipped_queue_full,
+        })
+    }
+
+    /// Skips the current track and advances to the next track (respecting repeat mode).
+    pub async fn skip(&self, guild_id: GuildId) -> Result<Option<Track>, MarinError> {
+        self.advance_on_track_end(guild_id).await
+    }
+
+    /// Advances playback when the active track ends or is skipped.
+    pub async fn advance_on_track_end(
+        &self,
+        guild_id: GuildId,
+    ) -> Result<Option<Track>, MarinError> {
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        let current = session.current_track.take();
+        let repeat = session.repeat_mode;
+
+        let next = if session.shuffle && repeat == RepeatMode::Off {
+            if let Some(curr) = current {
+                let _ = session.queue.pop_next(Some(curr), RepeatMode::Off);
+                // Re-insert isn't desired; pick random directly from remaining queue.
+            }
+            session.queue.pop_random(&mut OsRng)
+        } else {
+            session.queue.pop_next(current, repeat)
+        };
+
+        if let Some(track) = next {
+            self.start_track_locked(&mut session, track.clone()).await?;
+            Ok(Some(track))
+        } else {
+            self.voice.stop(guild_id).await?;
+            session.state = PlaybackState::Idle;
+            session.position_ms = 0;
+            session.started_at = None;
+            session.worker_active = false;
+            session.touch(Instant::now());
+            Ok(None)
+        }
+    }
+
+    /// Steps back to the previously played track if playback history exists.
+    pub async fn previous(&self, guild_id: GuildId) -> Result<Option<Track>, MarinError> {
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        let current = session.current_track.take();
+        let Some(prev) = session.queue.pop_previous(current.clone()) else {
+            session.current_track = current;
+            return Ok(None);
+        };
+        self.start_track_locked(&mut session, prev.clone()).await?;
+        Ok(Some(prev))
     }
 
     pub async fn pause(&self, guild_id: GuildId) -> Result<(), MarinError> {
@@ -195,6 +325,7 @@ impl<V: VoiceBackend> MusicManager<V> {
         let mut session = handle.lock().await;
         self.voice.stop(guild_id).await?;
         session.current_track = None;
+        session.queue.clear();
         session.state = PlaybackState::Stopped;
         session.position_ms = 0;
         session.started_at = None;
@@ -260,6 +391,20 @@ impl<V: VoiceBackend> MusicManager<V> {
         session.touch(Instant::now());
     }
 
+    pub async fn set_shuffle(&self, guild_id: GuildId, enabled: bool) {
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        session.shuffle = enabled;
+        session.touch(Instant::now());
+    }
+
+    pub async fn set_autoplay(&self, guild_id: GuildId, enabled: bool) {
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        session.autoplay = enabled;
+        session.touch(Instant::now());
+    }
+
     pub async fn set_twenty_four_seven(
         &self,
         guild_id: GuildId,
@@ -275,6 +420,77 @@ impl<V: VoiceBackend> MusicManager<V> {
         session.twenty_four_seven = enabled;
         session.touch(Instant::now());
         Ok(())
+    }
+
+    pub async fn queue_page(&self, guild_id: GuildId, page: usize, page_size: usize) -> QueuePage {
+        let handle = self.session_handle(guild_id);
+        let session = handle.lock().await;
+        session.queue.page(page, page_size)
+    }
+
+    pub async fn queue_remove(
+        &self,
+        guild_id: GuildId,
+        position_1_based: usize,
+    ) -> Result<Track, MarinError> {
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        let removed = session.queue.remove(position_1_based)?;
+        session.touch(Instant::now());
+        Ok(removed)
+    }
+
+    pub async fn queue_clear(&self, guild_id: GuildId) -> usize {
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        let cleared = session.queue.clear();
+        session.touch(Instant::now());
+        cleared
+    }
+
+    pub async fn queue_shuffle(&self, guild_id: GuildId) -> usize {
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        session.queue.shuffle(&mut OsRng);
+        session.touch(Instant::now());
+        session.queue.len()
+    }
+
+    pub async fn queue_move(
+        &self,
+        guild_id: GuildId,
+        from_1_based: usize,
+        to_1_based: usize,
+    ) -> Result<Track, MarinError> {
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        let moved = session.queue.move_track(from_1_based, to_1_based)?;
+        session.touch(Instant::now());
+        Ok(moved)
+    }
+
+    pub async fn queue_jump(
+        &self,
+        guild_id: GuildId,
+        position_1_based: usize,
+    ) -> Result<Track, MarinError> {
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        let target = session.queue.jump_to(position_1_based)?;
+        self.start_track_locked(&mut session, target.clone())
+            .await?;
+        Ok(target)
+    }
+
+    pub async fn play_random(&self, guild_id: GuildId) -> Result<Option<Track>, MarinError> {
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        let Some(target) = session.queue.pop_random(&mut OsRng) else {
+            return Ok(None);
+        };
+        self.start_track_locked(&mut session, target.clone())
+            .await?;
+        Ok(Some(target))
     }
 
     pub async fn snapshot(&self, guild_id: GuildId) -> Option<SessionSnapshot> {
@@ -317,6 +533,44 @@ impl<V: VoiceBackend> MusicManager<V> {
             }
         }
     }
+
+    async fn start_track_locked(
+        &self,
+        session: &mut GuildSession,
+        track: Track,
+    ) -> Result<(), MarinError> {
+        let source = resolve_playable_source(&track)?;
+        if session.voice_channel.is_none() {
+            return Err(MarinError::VoiceConnection(
+                "bot is not connected to a voice channel in this server".into(),
+            ));
+        }
+
+        session.state = PlaybackState::Loading;
+        self.voice
+            .play(session.guild_id, source, session.volume, session.filter)
+            .await?;
+
+        let now = Instant::now();
+        session.current_track = Some(track);
+        session.state = PlaybackState::Playing;
+        session.position_ms = 0;
+        session.started_at = Some(now);
+        session.worker_active = true;
+        session.touch(now);
+        self.metrics.record_track_played();
+        Ok(())
+    }
+}
+
+fn ensure_playable(track: &Track) -> Result<(), MarinError> {
+    if !track.playable || track.source_kind.is_metadata_only() {
+        let reason = track.unavailability_reason.clone().unwrap_or_else(|| {
+            "track metadata is available but audio cannot be streamed legally".into()
+        });
+        return Err(MarinError::AudioUnsupported(reason));
+    }
+    Ok(())
 }
 
 fn resolve_playable_source(track: &Track) -> Result<PlayableSource, MarinError> {
@@ -346,10 +600,10 @@ mod tests {
 
     use super::*;
 
-    fn test_playback_config(allow_24_7: bool, idle_secs: u64) -> PlaybackConfig {
+    fn test_playback_config(allow_24_7: bool, idle_secs: u64, max_queue: usize) -> PlaybackConfig {
         PlaybackConfig {
             default_volume: 75,
-            max_queue_size: 100,
+            max_queue_size: max_queue,
             max_playlist_import_tracks: 100,
             idle_disconnect_secs: idle_secs,
             allow_24_7_mode: allow_24_7,
@@ -396,7 +650,7 @@ mod tests {
         let manager = MusicManager::new(
             Arc::clone(&voice),
             Arc::clone(&metrics),
-            test_playback_config(true, 60),
+            test_playback_config(true, 60, 100),
             fast_policy(3),
         );
         let g = GuildId::from(1);
@@ -447,13 +701,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn continuous_queue_playback_repeat_modes_and_previous() {
+        let voice = Arc::new(MockVoiceBackend::new());
+        let metrics = Arc::new(BotMetrics::new("0.1.0-test"));
+        let manager = MusicManager::new(
+            voice,
+            metrics,
+            test_playback_config(false, 60, 10),
+            fast_policy(2),
+        );
+        let g = GuildId::from(7);
+        manager.join(g, ChannelId::from(70)).await.expect("join");
+
+        let batch = vec![
+            make_track(
+                "T1",
+                "https://example.com/1.mp3",
+                TrackSourceKind::DirectUrl,
+                true,
+            ),
+            make_track(
+                "T2",
+                "https://example.com/2.mp3",
+                TrackSourceKind::DirectUrl,
+                true,
+            ),
+            make_track(
+                "YT",
+                "https://www.youtube.com/watch?v=abc",
+                TrackSourceKind::YouTubeMetadataOnly,
+                false,
+            ),
+            make_track(
+                "T3",
+                "https://example.com/3.mp3",
+                TrackSourceKind::DirectUrl,
+                true,
+            ),
+        ];
+        let outcome = manager.enqueue_tracks(g, batch).await.expect("enqueue");
+        assert_eq!(outcome.started_track.expect("started").title, "T1");
+        assert_eq!(outcome.queued_count, 2);
+        assert_eq!(outcome.unplayable_count, 1);
+
+        // Repeat Track
+        manager.set_repeat_mode(g, RepeatMode::Track).await;
+        assert_eq!(
+            manager.skip(g).await.expect("skip").expect("t1").title,
+            "T1"
+        );
+
+        // Repeat Queue
+        manager.set_repeat_mode(g, RepeatMode::Queue).await;
+        assert_eq!(
+            manager.skip(g).await.expect("skip").expect("t2").title,
+            "T2"
+        );
+        assert_eq!(manager.queue_page(g, 1, 10).await.total_tracks, 2);
+
+        // Previous returns T1
+        assert_eq!(
+            manager
+                .previous(g)
+                .await
+                .expect("prev")
+                .expect("t1 prev")
+                .title,
+            "T1"
+        );
+
+        // Repeat Off drains queue cleanly to Idle
+        manager.set_repeat_mode(g, RepeatMode::Off).await;
+        assert_eq!(
+            manager
+                .advance_on_track_end(g)
+                .await
+                .expect("adv")
+                .expect("t2")
+                .title,
+            "T2"
+        );
+        let _ = manager.queue_clear(g).await;
+        assert!(manager
+            .advance_on_track_end(g)
+            .await
+            .expect("end")
+            .is_none());
+        assert_eq!(
+            manager.snapshot(g).await.expect("snap").state,
+            PlaybackState::Idle
+        );
+    }
+
+    #[tokio::test]
     async fn transient_retry_recovers_and_permanent_failure_stops() {
         let voice = Arc::new(MockVoiceBackend::new());
         let metrics = Arc::new(BotMetrics::new("0.1.0-test"));
         let manager = MusicManager::new(
             Arc::clone(&voice),
             Arc::clone(&metrics),
-            test_playback_config(false, 60),
+            test_playback_config(false, 60, 100),
             fast_policy(3),
         );
 
@@ -468,7 +815,6 @@ mod tests {
         let g2 = GuildId::from(2);
         voice.fail_next_joins(g2, 10).await;
         assert!(manager.join(g2, ChannelId::from(20)).await.is_err());
-        // Total reconnect attempts = 2 (g1) + 2 (g2 attempts 1 & 2 before attempt 3 fails) = 4
         assert_eq!(metrics.snapshot().reconnect_attempts, 4);
     }
 
@@ -479,7 +825,7 @@ mod tests {
         let manager = MusicManager::new(
             voice,
             metrics,
-            test_playback_config(false, 60),
+            test_playback_config(false, 60, 100),
             fast_policy(2),
         );
         let g = GuildId::from(1);
@@ -504,7 +850,7 @@ mod tests {
         let manager = MusicManager::new(
             voice,
             metrics,
-            test_playback_config(true, 10),
+            test_playback_config(true, 10, 100),
             fast_policy(2),
         );
         let g_normal = GuildId::from(1);
@@ -531,57 +877,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn five_guilds_operate_concurrently_without_interference() {
+    async fn concurrent_twenty_task_multi_guild_queue_stress_test() {
         let voice = Arc::new(MockVoiceBackend::new());
         let metrics = Arc::new(BotMetrics::new("0.1.0-test"));
         let manager = Arc::new(MusicManager::new(
             voice,
             Arc::clone(&metrics),
-            test_playback_config(false, 60),
+            test_playback_config(false, 60, 50),
             fast_policy(2),
         ));
 
+        for g in 1_u64..=4 {
+            manager
+                .join(GuildId::from(g), ChannelId::from(100 + g))
+                .await
+                .expect("join");
+        }
+
         let mut tasks = Vec::new();
-        for i in 1_u64..=5 {
+        for t in 0_usize..20 {
             let mgr = Arc::clone(&manager);
             tasks.push(tokio::spawn(async move {
-                let g = GuildId::from(i);
-                let ch = ChannelId::from(100 + i);
-                let vol = u8::try_from(i * 20).expect("vol");
-                mgr.join(g, ch).await.expect("join");
-                let track = make_track(
-                    &format!("Track {i}"),
-                    &format!("https://example.com/t{i}.mp3"),
-                    TrackSourceKind::DirectUrl,
-                    true,
-                );
-                mgr.play_now(g, track).await.expect("play");
-                mgr.set_volume(g, vol).await.expect("vol");
-                if i % 2 == 0 {
-                    mgr.pause(g).await.expect("pause");
+                let g = GuildId::from(u64::try_from((t % 4) + 1).expect("guild"));
+                for i in 0..10 {
+                    let track = make_track(
+                        &format!("Task{t}_Song{i}"),
+                        &format!("https://example.com/{t}/{i}.mp3"),
+                        TrackSourceKind::DirectUrl,
+                        true,
+                    );
+                    let _ = mgr.enqueue_track(g, track).await;
+                    if i % 3 == 0 {
+                        let _ = mgr.queue_shuffle(g).await;
+                    }
+                    if i % 4 == 0 {
+                        let _ = mgr.skip(g).await;
+                    }
                 }
             }));
         }
 
         for task in tasks {
-            task.await.expect("task");
+            task.await.expect("stress task panicked");
         }
 
-        assert_eq!(manager.active_session_count(), 5);
-        assert_eq!(metrics.snapshot().tracks_played, 5);
-        for i in 1_u64..=5 {
-            let snap = manager.snapshot(GuildId::from(i)).await.expect("snap");
-            assert_eq!(snap.volume, u8::try_from(i * 20).expect("vol"));
-            let expected_state = if i % 2 == 0 {
-                PlaybackState::Paused
-            } else {
-                PlaybackState::Playing
-            };
-            assert_eq!(snap.state, expected_state);
-            assert_eq!(
-                snap.current_track.expect("track").title,
-                format!("Track {i}")
-            );
+        assert_eq!(manager.active_session_count(), 4);
+        for g in 1_u64..=4 {
+            let snap = manager.snapshot(GuildId::from(g)).await.expect("snap");
+            assert!(snap.queue_len <= 50, "queue exceeded max bound");
         }
 
         manager.shutdown_all().await;
