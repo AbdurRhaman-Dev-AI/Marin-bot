@@ -1,0 +1,24 @@
+[package]
+name = "marin-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+dashmap.workspace = true
+marin-common.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serenity.workspace = true
+songbird.workspace = true
+symphonia.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true

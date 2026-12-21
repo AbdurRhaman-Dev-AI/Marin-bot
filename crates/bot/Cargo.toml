@@ -13,11 +13,14 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+marin-audio.workspace = true
 marin-commands.workspace = true
 marin-common.workspace = true
 marin-config.workspace = true
 marin-monitoring.workspace = true
+marin-music.workspace = true
 serenity.workspace = true
+songbird.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

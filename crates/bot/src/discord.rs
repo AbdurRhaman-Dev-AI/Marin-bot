@@ -3,15 +3,18 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use async_trait::async_trait;
+use marin_audio::{ReconnectPolicy, SongbirdVoiceBackend};
 use marin_commands::{all_slash_commands, build_error_embed, CommandContext, CommandDispatcher};
 use marin_common::{GuildId, MarinError, UserId};
 use marin_config::AppConfig;
 use marin_monitoring::BotMetrics;
+use marin_music::MusicManager;
 use serenity::all::{
     Client, Command, Context, CreateInteractionResponse, CreateInteractionResponseMessage,
     EventHandler, GatewayIntents, Guild, GuildId as SerenityGuildId, Interaction, Permissions,
     Ready, ResumedEvent, UnavailableGuild,
 };
+use songbird::SerenityInit;
 
 /// Serenity event handler bridging Discord Gateway events to MARIN BOT subsystems.
 pub struct MarinEventHandler {
@@ -150,22 +153,40 @@ impl EventHandler for MarinEventHandler {
     }
 }
 
-/// Builds the Serenity Discord client using minimal required gateway intents.
+/// Builds the Serenity Discord client with Songbird voice support and minimal required intents.
 pub async fn build_discord_client(
     config: &AppConfig,
     metrics: Arc<BotMetrics>,
-) -> anyhow::Result<Client> {
+) -> anyhow::Result<(Client, Arc<MusicManager<SongbirdVoiceBackend>>)> {
     let dispatcher = Arc::new(CommandDispatcher::new(
         Duration::from_secs(config.security.command_cooldown_secs),
         config.playback.default_locale,
         Arc::clone(&metrics),
     ));
 
+    let songbird_manager = songbird::Songbird::serenity();
+    let voice_backend = Arc::new(
+        SongbirdVoiceBackend::new(
+            Arc::clone(&songbird_manager),
+            config.providers.ffmpeg_path.clone(),
+        )
+        .context("failed to initialize Songbird voice backend")?,
+    );
+    let music_manager = Arc::new(MusicManager::new(
+        voice_backend,
+        Arc::clone(&metrics),
+        config.playback.clone(),
+        ReconnectPolicy::default(),
+    ));
+
     let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
     let handler = MarinEventHandler::new(metrics, dispatcher, config.discord.dev_guild_id);
 
-    Client::builder(config.discord.token.expose_secret(), intents)
+    let client = Client::builder(config.discord.token.expose_secret(), intents)
         .event_handler(handler)
+        .register_songbird_with(songbird_manager)
         .await
-        .context("failed to construct Discord client")
+        .context("failed to construct Discord client")?;
+
+    Ok((client, music_manager))
 }

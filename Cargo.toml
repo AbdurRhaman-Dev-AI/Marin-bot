@@ -5,6 +5,8 @@ members = [
     "crates/config",
     "crates/monitoring",
     "crates/commands",
+    "crates/audio",
+    "crates/music",
     "crates/bot",
 ]
 
@@ -47,9 +49,14 @@ http-body-util = "0.1"
 async-trait = "0.1"
 dashmap = "6"
 serenity = { version = "0.12", default-features = false, features = ["builder", "cache", "client", "gateway", "http", "model", "rustls_backend", "voice"] }
+songbird = "0.6.1"
+symphonia = { version = "0.5", features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 
 # Internal workspace crates
 marin-common = { path = "crates/common" }
 marin-config = { path = "crates/config" }
 marin-monitoring = { path = "crates/monitoring" }
 marin-commands = { path = "crates/commands" }
+marin-audio = { path = "crates/audio" }
+marin-music = { path = "crates/music" }

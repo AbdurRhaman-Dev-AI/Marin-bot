@@ -1,0 +1,23 @@
+[package]
+name = "marin-music"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dashmap.workspace = true
+marin-audio.workspace = true
+marin-common.workspace = true
+marin-config.workspace = true
+marin-monitoring.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
