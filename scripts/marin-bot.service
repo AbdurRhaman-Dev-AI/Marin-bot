@@ -1,0 +1,35 @@
+[Unit]
+Description=MARIN BOT — Production Rust Discord Music Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=marin
+Group=marin
+WorkingDirectory=/opt/marin-bot
+EnvironmentFile=/opt/marin-bot/.env
+ExecStart=/opt/marin-bot/bin/marin-bot
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+# Conservative resource limits so co-hosted Minecraft servers remain unaffected
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=128
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/marin-bot
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=marin-bot
+
+[Install]
+WantedBy=multi-user.target

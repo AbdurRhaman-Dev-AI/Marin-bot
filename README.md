@@ -2,63 +2,59 @@
 
 Production-grade, lightweight, open-source Discord music bot written in **Rust**.
 
-MARIN BOT is designed as a reliable multi-server Discord music application with strict separation between **metadata providers** and **authorized audio playback providers**, per-guild session isolation, safe resource limits, and clean modular architecture.
+MARIN BOT is engineered as a fast, modular, multi-server Discord music application featuring strict separation between **metadata providers** and **authorized audio playback providers**, Discord DAVE/E2EE voice encryption via Songbird, isolated per-guild queues and sessions, interactive button controls, MongoDB persistence with safe in-memory fallback, and Linux VPS deployment readiness.
 
-## Design Principles
+## Key Features
 
-- **Rust Modular Monolith:** Fast, low memory footprint, safe concurrency via Tokio, strict Clippy linting, and `#![forbid(unsafe_code)]`.
-- **Legal & Provider Separation:** Metadata providers (such as YouTube Data API v3 for playlists/videos) are strictly separated from authorized audio sources (direct permitted audio URLs, Discord attachments, local permitted audio files, and licensed/open catalogs). No unauthorized audio extraction or DRM circumvention is included.
-- **Multi-Server Isolation:** Every Discord guild runs its own independent session, queue, settings, and voice state keyed by `GuildId`.
-- **Security by Default:** Redacted secret wrappers, SSRF-safe URL validation, bounded queues and imports, and sanitized user-facing error messages.
-
-## Workspace Layout (Milestone 1)
-
-```text
-marin-bot/
-├── Cargo.toml
-├── Cargo.lock
-├── LICENSE
-├── .env.example
-├── rustfmt.toml
-└── crates/
-    ├── common/       # Shared IDs, domain models, SecretString, errors, URL security
-    ├── config/       # Typed environment configuration & validation
-    ├── monitoring/   # Structured tracing, atomic metrics, Axum health endpoints
-    └── bot/          # Application entrypoint, CLI checks, graceful shutdown
-```
-
-Additional crates (`queue`, `providers`, `playlists`, `database`, `audio`, `music`, `commands`) are added incrementally in their respective milestones.
+- **11-Crate Modular Rust Workspace:** `#![forbid(unsafe_code)]`, strict Clippy pedantic linting (`-D warnings`), Tokio async runtime.
+- **Legal & Provider Separation:** Metadata-only imports (YouTube Data API v3 playlists & videos with full pagination, unavailable/private tracking, and progress events) are cleanly separated from authorized audio playback (direct public audio URLs, confined local permitted audio files, Audius, and Jamendo).
+- **Voice Reliability & Discord E2EE:** `songbird 0.6.1` with native `davey` DAVE/MLS encryption, `opus2`, Symphonia native decoding (zero FFmpeg overhead when filters are off), and bounded exponential-backoff reconnection.
+- **Optional FFmpeg Audio Filters:** `Bass Boost`, `Treble Boost`, `Nightcore`, `Slowed`, `Volume Normalize`, and custom 3-band EQ — spawned only when enabled and reaped automatically on drop.
+- **27 Slash Commands & Interactive Player UI:** Now Playing embeds with live button controls (`Previous`, `Pause`/`Resume`, `Skip`, `Stop`, `Shuffle`, `Repeat`, `Queue`), paginated queues, `/playnext`, shuffle, repeat modes, autoplay via authorized recommendations, `/djrole`, `/voteskip`, `/votestop`, saved personal & server playlists, history, and stats.
+- **Security by Default:** `SecretString` redaction (`[REDACTED]`), SSRF-blocking URL validation, path-traversal blocking for local files, safe user-facing errors, privacy opt-out for playback history, and bounded queues/imports/cooldowns.
+- **English & Bengali Localization Foundation:** Ready for English (`en`) and Bengali (`bn`) locales.
 
 ## Quick Start
 
-1. Copy `.env.example` to `.env` and fill in your configuration values:
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-2. Validate your configuration without connecting to Discord:
-   ```powershell
-   cargo run -p marin-bot -- --check-config
-   ```
-3. Run tests and checks:
-   ```powershell
-   cargo fmt --all -- --check
-   cargo clippy --workspace --all-targets --all-features -- -D warnings
-   cargo test --workspace --all-features
-   ```
+```bash
+cp .env.example .env
+# Add your DISCORD_TOKEN (and optional MONGODB_URI, YOUTUBE_API_KEY, etc.)
+
+# Validate configuration without connecting to Discord
+cargo run --release -p marin-bot -- --check-config
+
+# Run the self-contained live end-to-end demo (health server, Symphonia, FFmpeg, 2 guilds)
+cargo run --release -p marin-bot -- --demo
+
+# Start the live Discord bot
+cargo run --release -p marin-bot
+```
+
+## Documentation
+
+| Document | Description |
+| :--- | :--- |
+| [INSTALLATION.md](docs/INSTALLATION.md) | Prerequisites for Windows & Linux, Discord app setup |
+| [DEVELOPMENT.md](docs/DEVELOPMENT.md) | Workspace layout, workflow, coding conventions |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | System diagram, crate responsibilities, future dashboard design |
+| [COMMANDS.md](docs/COMMANDS.md) | All 27 slash commands, subcommands, permissions, buttons |
+| [CONFIGURATION.md](docs/CONFIGURATION.md) | Complete `.env` reference & validation rules |
+| [DEPLOYMENT.md](docs/DEPLOYMENT.md) | Hostinger Linux VPS, Docker, `systemd`, Minecraft co-hosting, backups |
+| [SECURITY.md](docs/SECURITY.md) | Secret handling, SSRF/path protection, privacy & auditing |
+| [TESTING.md](docs/TESTING.md) | Test breakdown, real benchmark numbers, live vs mock verification |
+| [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common issues & fixes |
 
 ## Milestone Progress
 
-- [x] **Milestone 1 — Project Foundation:** Workspace, shared types, SSRF/secret security helpers, config validation, tracing, metrics, Axum health server, CLI `--check-config`, graceful shutdown.
-- [x] **Milestone 2 — Discord Foundation:** Serenity gateway client, minimal intents, slash command registry, permission checks, cooldown enforcement, EN/BN i18n foundation, safe ephemeral error embeds.
-- [x] **Milestone 3 — Music Engine:** Audio pipeline with Symphonia native decoding, optional FFmpeg filters (bass/treble/EQ/nightcore/slowed/normalize), Songbird DAVE/E2EE voice backend, bounded reconnect backoff, per-guild `MusicManager`, real WAV/FFmpeg tests, and multi-guild isolation tests.
-- [x] **Milestone 4 — Main Play Command & Playlist Metadata Import:** Modular `marin-providers` crate with URL/local path validator (SSRF & traversal protection), paginated YouTube Data API v3 metadata importer (with private/deleted tracking, progress events, truncation limits, and legal metadata-only separation), direct public audio URLs, permitted local audio library, Audius & Jamendo authorized catalogs, and full mock-server integration tests.
-- [x] **Milestone 5 — Queue & Playback Controls:** Bounded `marin-queue` crate (ordering, `playnext`, remove, clear, move, jump, Fisher-Yates shuffle, random pick, duplicate removal, pagination, history cap, repeat modes) integrated into `marin-music` with continuous playback and 20-task concurrent multi-guild stress tests.
-- [x] **Milestone 6 — Interactive Discord Player UI:** Branded Now Playing embeds, live button controls (`Previous`, `Pause`/`Resume`, `Skip`, `Stop`, `Shuffle`, `Repeat`, `Queue`), paginated queue embeds, and playlist import summaries.
-- [x] **Milestone 7 — MongoDB Persistence & Saved Playlists:** `marin-database` (`mongodb 3.10.2` with `rustls/ring`, connection pooling, indexes, TTL history retention, versioned migrations + `InMemoryStore`) and `marin-playlists` (personal & server playlists with strict privacy/ownership checks).
-- [x] **Milestone 8 — Multi-Server Isolation:** Per-guild `MusicManager`, `VoteManager`, `CooldownManager`, settings, and tracked player messages verified under concurrent multi-guild stress tests.
-- [x] **Milestone 9 — Advanced Features (DJ, Vote Skip, Autoplay, Effects, 24/7):** All 27 slash commands & 7 buttons wired in unified `MarinApp` + Serenity handler, MongoDB fallback to in-memory, voice disconnect cleanup, periodic idle reaper, and self-contained `--demo` mode.
-- [x] **Milestone 10 — Optimization & Benchmarks:** Pure-Rust benchmarks for 1,000-track queue operations, URL/ISO-8601 parsing, and SSRF validation, plus 10-guild soak & cleanup verification.
-- [ ] **Milestone 11 — Production Preparation & Linux VPS Deployment**
+- [x] **Milestone 1 — Project Foundation** (`a12ddf5`)
+- [x] **Milestone 2 — Discord Foundation** (`06ce451`)
+- [x] **Milestone 3 — Music Engine** (`a80a902`)
+- [x] **Milestone 4 — Providers & Paginated Playlist Import** (`db8b471`)
+- [x] **Milestone 5 — Bounded Queue & Continuous Playback Controls** (`71e6e09`)
+- [x] **Milestone 7 — MongoDB Persistence & Saved Playlists** (`3a91eef`)
+- [x] **Milestones 6, 8 & 9 — Interactive Player UI, Multi-Server Isolation, DJ/Voting/Autoplay & Demo** (`af4261b`)
+- [x] **Milestone 10 — Optimization, Benchmarks & 10-Guild Soak Tests** (`826662a`)
+- [x] **Milestone 11 — Hostinger VPS Deployment, CI & Full Documentation**
 
 ## License
 
