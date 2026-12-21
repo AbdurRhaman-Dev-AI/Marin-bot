@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "name": "initial_indexes",
+  "description": "Initial MongoDB collections and indexes for MARIN BOT.",
+  "collections": [
+    {
+      "name": "schema_migrations",
+      "indexes": [
+        { "keys": { "version": 1 }, "unique": true }
+      ]
+    },
+    {
+      "name": "guild_settings",
+      "indexes": [
+        { "keys": { "guild_id": 1 }, "unique": true }
+      ]
+    },
+    {
+      "name": "user_preferences",
+      "indexes": [
+        { "keys": { "user_id": 1 }, "unique": true }
+      ]
+    },
+    {
+      "name": "saved_playlists",
+      "indexes": [
+        { "keys": { "id": 1 }, "unique": true },
+        { "keys": { "owner_id": 1, "guild_id": 1, "is_server_playlist": 1, "name_lower": 1 } }
+      ]
+    },
+    {
+      "name": "playback_history",
+      "indexes": [
+        { "keys": { "guild_id": 1, "played_at": -1 } },
+        { "keys": { "user_id": 1, "played_at": -1 } },
+        { "keys": { "played_at": 1 }, "ttl_env": "HISTORY_RETENTION_DAYS" }
+      ]
+    }
+  ]
+}

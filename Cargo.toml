@@ -9,6 +9,8 @@ members = [
     "crates/queue",
     "crates/music",
     "crates/providers",
+    "crates/database",
+    "crates/playlists",
     "crates/bot",
 ]
 
@@ -50,6 +52,8 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 async-trait = "0.1"
 dashmap = "6"
+futures-util = "0.3"
+mongodb = "=3.10.2"
 rand = "0.8"
 serenity = { version = "0.12", default-features = false, features = ["builder", "cache", "client", "gateway", "http", "model", "rustls_backend", "voice"] }
 songbird = "0.6.1"
@@ -64,3 +68,4 @@ marin-commands = { path = "crates/commands" }
 marin-audio = { path = "crates/audio" }
 marin-queue = { path = "crates/queue" }
 marin-music = { path = "crates/music" }
+marin-database = { path = "crates/database" }
