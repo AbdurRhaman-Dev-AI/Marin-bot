@@ -4,6 +4,7 @@ members = [
     "crates/common",
     "crates/config",
     "crates/monitoring",
+    "crates/commands",
     "crates/bot",
 ]
 
@@ -43,8 +44,12 @@ dotenvy = "0.15"
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+async-trait = "0.1"
+dashmap = "6"
+serenity = { version = "0.12", default-features = false, features = ["builder", "cache", "client", "gateway", "http", "model", "rustls_backend", "voice"] }
 
 # Internal workspace crates
 marin-common = { path = "crates/common" }
 marin-config = { path = "crates/config" }
 marin-monitoring = { path = "crates/monitoring" }
+marin-commands = { path = "crates/commands" }

@@ -49,7 +49,7 @@ Additional crates (`queue`, `providers`, `playlists`, `database`, `audio`, `musi
 ## Milestone Progress
 
 - [x] **Milestone 1 — Project Foundation:** Workspace, shared types, SSRF/secret security helpers, config validation, tracing, metrics, Axum health server, CLI `--check-config`, graceful shutdown.
-- [ ] **Milestone 2 — Discord Foundation**
+- [x] **Milestone 2 — Discord Foundation:** Serenity gateway client, minimal intents, slash command registry, permission checks, cooldown enforcement, EN/BN i18n foundation, safe ephemeral error embeds.
 - [ ] **Milestone 3 — Music Engine**
 - [ ] **Milestone 4 — Main Play Command & Playlist Metadata Import**
 - [ ] **Milestone 5 — Queue & Playback Controls**

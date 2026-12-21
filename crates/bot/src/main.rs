@@ -1,5 +1,7 @@
 //! MARIN BOT application entrypoint.
 
+mod discord;
+
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -49,23 +51,41 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    // Milestone 2 wires the Serenity Discord Gateway client here before marking ready.
-    metrics.set_ready(true);
-    tracing::info!("MARIN BOT foundation runtime ready; awaiting shutdown signal");
+    let mut client = discord::build_discord_client(&config, Arc::clone(&metrics)).await?;
+    let shard_manager = Arc::clone(&client.shard_manager);
+    let signal_shutdown = shutdown.clone();
+    let signal_metrics = Arc::clone(&metrics);
 
-    wait_for_shutdown_signal().await;
-    tracing::info!("shutdown signal received; stopping MARIN BOT gracefully");
-    metrics.set_ready(false);
-    shutdown.cancel();
+    let signal_handle = tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        tracing::info!("shutdown signal received; stopping MARIN BOT gracefully");
+        signal_metrics.set_ready(false);
+        signal_shutdown.cancel();
+        shard_manager.shutdown_all().await;
+    });
 
+    if let Err(err) = client.start().await {
+        metrics.set_ready(false);
+        shutdown.cancel();
+        tracing::error!(error = %err, "Discord client exited with error");
+        return Err(err).context("Discord client failed");
+    }
+
+    signal_shutdown_complete(signal_handle, health_handle).await;
+    tracing::info!("MARIN BOT stopped cleanly");
+    Ok(())
+}
+
+async fn signal_shutdown_complete(
+    signal_handle: tokio::task::JoinHandle<()>,
+    health_handle: Option<tokio::task::JoinHandle<()>>,
+) {
+    signal_handle.abort();
     if let Some(handle) = health_handle {
         if let Err(err) = handle.await {
             tracing::warn!(error = %err, "health server task join failed");
         }
     }
-
-    tracing::info!("MARIN BOT stopped cleanly");
-    Ok(())
 }
 
 async fn wait_for_shutdown_signal() {
