@@ -17,6 +17,24 @@ async fn main() -> anyhow::Result<()> {
         return demo::run_demo().await;
     }
 
+    if let Some(idx) = args.iter().position(|arg| arg == "--self-test-voice") {
+        let guild_id: u64 = args
+            .get(idx + 1)
+            .context("missing guild_id for --self-test-voice")?
+            .parse()
+            .context("invalid guild_id")?;
+        let channel_id: u64 = args
+            .get(idx + 2)
+            .context("missing channel_id for --self-test-voice")?
+            .parse()
+            .context("invalid channel_id")?;
+        let config = AppConfig::from_env().context("failed to load configuration")?;
+        config
+            .validate(true)
+            .context("configuration validation failed")?;
+        return discord::run_live_voice_self_test(&config, guild_id, channel_id).await;
+    }
+
     let check_config_only = args.iter().any(|arg| arg == "--check-config");
 
     let config = AppConfig::from_env().context("failed to load configuration")?;

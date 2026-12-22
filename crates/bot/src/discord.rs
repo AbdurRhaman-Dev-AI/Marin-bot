@@ -18,10 +18,10 @@ use marin_playlists::PlaylistService;
 use marin_providers::ProviderHub;
 use serenity::all::{
     ChannelId as SerenityChannelId, Client, Command, CommandDataOption, CommandDataOptionValue,
-    CommandInteraction, Context, CreateInteractionResponse, CreateInteractionResponseMessage,
-    EditInteractionResponse, EditMessage, EventHandler, GatewayIntents, Guild,
-    GuildId as SerenityGuildId, Interaction, MessageId as SerenityMessageId, Permissions, Ready,
-    ResumedEvent, RoleId, UnavailableGuild, VoiceState,
+    CommandInteraction, Context, CreateInteractionResponse, CreateInteractionResponseFollowup,
+    CreateInteractionResponseMessage, EditInteractionResponse, EditMessage, EventHandler,
+    GatewayIntents, Guild, GuildId as SerenityGuildId, Interaction, MessageId as SerenityMessageId,
+    Permissions, Ready, ResumedEvent, RoleId, UnavailableGuild, VoiceState,
 };
 use songbird::SerenityInit;
 use tokio::sync::mpsc;
@@ -185,38 +185,7 @@ impl<S: DataStore + 'static> EventHandler for MarinEventHandler<S> {
         match interaction {
             Interaction::Command(cmd) => self.handle_command_interaction(ctx, cmd).await,
             Interaction::Component(comp) => {
-                let Some(gid) = comp.guild_id else {
-                    return;
-                };
-                tracing::info!(
-                    guild_id = gid.get(),
-                    user_id = comp.user.id.get(),
-                    button = %comp.data.custom_id,
-                    "button interaction received"
-                );
-                let is_admin = comp
-                    .member
-                    .as_ref()
-                    .and_then(|m| m.permissions)
-                    .is_some_and(Permissions::administrator);
-                let roles = comp.member.as_ref().map_or(&[][..], |m| m.roles.as_slice());
-                let (access, _) = self
-                    .build_member_access(&ctx, Some(gid), comp.user.id.get(), is_admin, roles)
-                    .await;
-
-                let reply = self
-                    .app
-                    .handle_button(GuildId::from(gid.get()), &comp.data.custom_id, &access)
-                    .await;
-                let msg = reply_to_message(reply.clone());
-                let response = if reply.is_player_message {
-                    CreateInteractionResponse::UpdateMessage(msg)
-                } else {
-                    CreateInteractionResponse::Message(msg)
-                };
-                if let Err(err) = comp.create_response(&ctx.http, response).await {
-                    tracing::warn!(error = %err, "failed to respond to button interaction");
-                }
+                self.handle_component_interaction(ctx, comp).await;
             }
             _ => {}
         }
@@ -224,6 +193,69 @@ impl<S: DataStore + 'static> EventHandler for MarinEventHandler<S> {
 }
 
 impl<S: DataStore + 'static> MarinEventHandler<S> {
+    async fn handle_component_interaction(
+        &self,
+        ctx: Context,
+        comp: serenity::all::ComponentInteraction,
+    ) {
+        let Some(gid) = comp.guild_id else {
+            return;
+        };
+        tracing::info!(
+            guild_id = gid.get(),
+            user_id = comp.user.id.get(),
+            button = %comp.data.custom_id,
+            "button interaction received"
+        );
+
+        let is_ephemeral_view =
+            comp.data.custom_id.starts_with("marin:queue:") || comp.data.custom_id == "marin:info";
+        let deferred = if is_ephemeral_view {
+            false
+        } else {
+            comp.defer(&ctx.http).await.is_ok()
+        };
+
+        let is_admin = comp
+            .member
+            .as_ref()
+            .and_then(|m| m.permissions)
+            .is_some_and(Permissions::administrator);
+        let roles = comp.member.as_ref().map_or(&[][..], |m| m.roles.as_slice());
+        let (access, _) = self
+            .build_member_access(&ctx, Some(gid), comp.user.id.get(), is_admin, roles)
+            .await;
+
+        let reply = self
+            .app
+            .handle_button(GuildId::from(gid.get()), &comp.data.custom_id, &access)
+            .await;
+
+        if deferred {
+            if reply.is_player_message {
+                if let Err(err) = comp.edit_response(&ctx.http, reply_to_edit(reply)).await {
+                    tracing::warn!(error = %err, "failed to edit deferred button response");
+                }
+            } else if let Err(err) = comp
+                .create_followup(&ctx.http, reply_to_followup(reply))
+                .await
+            {
+                tracing::warn!(error = %err, "failed to send button followup");
+            }
+            return;
+        }
+
+        let msg = reply_to_message(reply.clone());
+        let response = if reply.is_player_message {
+            CreateInteractionResponse::UpdateMessage(msg)
+        } else {
+            CreateInteractionResponse::Message(msg)
+        };
+        if let Err(err) = comp.create_response(&ctx.http, response).await {
+            tracing::warn!(error = %err, "failed to respond to button interaction");
+        }
+    }
+
     async fn handle_command_interaction(&self, ctx: Context, command: CommandInteraction) {
         let cmd_name = command.data.name.clone();
         tracing::info!(
@@ -442,6 +474,19 @@ fn reply_to_edit_message(reply: RichReply) -> EditMessage {
     edit
 }
 
+fn reply_to_followup(reply: RichReply) -> CreateInteractionResponseFollowup {
+    let mut followup = CreateInteractionResponseFollowup::new()
+        .ephemeral(reply.ephemeral)
+        .components(reply.components);
+    if let Some(content) = reply.content {
+        followup = followup.content(content);
+    }
+    if let Some(embed) = reply.embed {
+        followup = followup.embed(embed);
+    }
+    followup
+}
+
 fn reply_to_edit(reply: RichReply) -> EditInteractionResponse {
     let mut edit = EditInteractionResponse::new().components(reply.components);
     if let Some(content) = reply.content {
@@ -623,4 +668,204 @@ pub async fn build_discord_client(
             Ok((client, music_manager))
         }
     }
+}
+
+struct ReadySignalHandler {
+    ready_tx: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+}
+
+#[async_trait]
+impl EventHandler for ReadySignalHandler {
+    async fn ready(&self, _ctx: Context, ready: Ready) {
+        println!(
+            "[SELF-TEST] Gateway ready as {} (id={})",
+            ready.user.name,
+            ready.user.id.get()
+        );
+        if let Some(tx) = self.ready_tx.lock().await.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Runs a real end-to-end live Discord voice & Audius streaming self-test against a target channel.
+pub async fn run_live_voice_self_test(
+    config: &AppConfig,
+    guild_id: u64,
+    channel_id: u64,
+) -> anyhow::Result<()> {
+    use songbird::tracks::PlayMode;
+
+    let _ = marin_monitoring::init_tracing(&config.monitoring);
+    println!(
+        "[SELF-TEST] Starting live Discord voice self-test: guild={guild_id} channel={channel_id}"
+    );
+    let metrics = Arc::new(BotMetrics::new(env!("CARGO_PKG_VERSION")));
+    let songbird_manager = songbird::Songbird::serenity();
+    let voice_backend = Arc::new(
+        SongbirdVoiceBackend::new(
+            Arc::clone(&songbird_manager),
+            config.providers.ffmpeg_path.clone(),
+        )
+        .context("failed to initialize Songbird voice backend")?,
+    );
+    let music = Arc::new(MusicManager::new(
+        Arc::clone(&voice_backend),
+        Arc::clone(&metrics),
+        config.playback.clone(),
+        ReconnectPolicy {
+            max_attempts: 2,
+            base_delay_ms: 250,
+            max_delay_ms: 1_000,
+        },
+    ));
+    let providers = Arc::new(
+        ProviderHub::from_config(&config.providers)
+            .context("failed to initialize music providers")?,
+    );
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let handler = ReadySignalHandler {
+        ready_tx: Arc::new(tokio::sync::Mutex::new(Some(ready_tx))),
+    };
+    let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
+    let mut client = Client::builder(config.discord.token.expose_secret(), intents)
+        .event_handler(handler)
+        .register_songbird_with(songbird_manager)
+        .await
+        .context("failed to construct Discord client")?;
+    let shard_manager = Arc::clone(&client.shard_manager);
+    let client_task = tokio::spawn(async move { client.start().await });
+
+    tokio::time::timeout(Duration::from_secs(20), ready_rx)
+        .await
+        .context("timed out waiting for Discord Gateway ready")?
+        .context("ready channel dropped before ready fired")?;
+
+    let test_result =
+        execute_live_voice_checks(&music, &voice_backend, &providers, guild_id, channel_id).await;
+    let _ = music.leave(GuildId::from(guild_id)).await;
+    shard_manager.shutdown_all().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), client_task).await;
+
+    let (p1, p2) = match test_result {
+        Ok(res) => res,
+        Err(err) => return Err(err),
+    };
+    assert_eq!(p1, PlayMode::Play);
+    assert_eq!(p2, PlayMode::Play);
+    println!("[SELF-TEST] ALL LIVE DISCORD VOICE CHECKS PASSED.");
+    Ok(())
+}
+
+async fn execute_live_voice_checks(
+    music: &MusicManager<SongbirdVoiceBackend>,
+    voice_backend: &SongbirdVoiceBackend,
+    providers: &ProviderHub,
+    guild_id: u64,
+    channel_id: u64,
+) -> anyhow::Result<(songbird::tracks::PlayMode, songbird::tracks::PlayMode)> {
+    let gid = GuildId::from(guild_id);
+    let cid = ChannelId::from(channel_id);
+
+    music
+        .join(gid, cid)
+        .await
+        .context("failed to join target voice channel")?;
+    println!("[SELF-TEST] Joined voice channel {channel_id} cleanly (DAVE/E2EE handshake OK)");
+
+    let tracks = providers
+        .search_tracks("lofi", 3, UserId::from(1))
+        .await
+        .context("Audius live search failed")?;
+    anyhow::ensure!(tracks.len() >= 2, "expected at least 2 live Audius tracks");
+    println!(
+        "[SELF-TEST] Found {} live Audius tracks; #1='{}' #2='{}'",
+        tracks.len(),
+        tracks[0].title,
+        tracks[1].title
+    );
+
+    let batch = music
+        .enqueue_tracks(gid, tracks.into_iter().take(2).collect())
+        .await
+        .context("enqueue failed")?;
+    anyhow::ensure!(
+        batch.started_track.is_some(),
+        "track #1 did not start playing"
+    );
+
+    let mut state1 = None;
+    for sec in 1..=10 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Some(st) = voice_backend.current_track_state(gid).await {
+            println!(
+                "[SELF-TEST] Track #1 poll t={sec}s: mode={:?} position={:?}",
+                st.playing, st.position
+            );
+            let done = st.position > Duration::ZERO
+                || !matches!(st.playing, songbird::tracks::PlayMode::Play);
+            state1 = Some(st);
+            if done {
+                break;
+            }
+        }
+    }
+    let state1 = state1.context("no Songbird TrackState for track #1")?;
+    anyhow::ensure!(
+        state1.playing == songbird::tracks::PlayMode::Play && state1.position > Duration::ZERO,
+        "track #1 is not actively playing audio frames: mode={:?} pos={:?}",
+        state1.playing,
+        state1.position
+    );
+
+    music.pause(gid).await.context("pause failed")?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    music.resume(gid).await.context("resume failed")?;
+    let v_up = music
+        .adjust_volume(gid, 10)
+        .await
+        .context("adjust_volume failed")?;
+    let (muted, m_vol) = music.toggle_mute(gid).await.context("mute failed")?;
+    let (unmuted, r_vol) = music.toggle_mute(gid).await.context("unmute failed")?;
+    println!("[SELF-TEST] Pause/Resume OK | Volume +10={v_up}% | Mute=({muted},{m_vol}) Unmute=({unmuted},{r_vol})");
+
+    let seek_pos = music
+        .seek_relative(gid, 10_000)
+        .await
+        .context("HTTP FFmpeg seek_relative failed")?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let state_after_seek = voice_backend
+        .current_track_state(gid)
+        .await
+        .context("no Songbird TrackState after HTTP seek")?;
+    println!(
+        "[SELF-TEST] Seek target={seek_pos}ms | After seek: mode={:?} position={:?}",
+        state_after_seek.playing, state_after_seek.position
+    );
+    anyhow::ensure!(
+        state_after_seek.playing == songbird::tracks::PlayMode::Play,
+        "track failed to resume playing after HTTP seek"
+    );
+
+    let next_track = music
+        .skip(gid)
+        .await
+        .context("skip failed")?
+        .context("skip did not advance to track #2")?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let state2 = voice_backend
+        .current_track_state(gid)
+        .await
+        .context("no Songbird TrackState for track #2")?;
+    println!(
+        "[SELF-TEST] Skipped to #2='{}' | mode={:?} position={:?}",
+        next_track.title, state2.playing, state2.position
+    );
+    anyhow::ensure!(
+        state2.playing == songbird::tracks::PlayMode::Play,
+        "track #2 is not playing after skip"
+    );
+
+    Ok((state1.playing, state2.playing))
 }

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use marin_audio::build_streaming_http_client;
+use marin_audio::build_api_http_client;
 use marin_common::{MarinError, Track, UserId};
 use marin_config::ProvidersConfig;
 use tokio::sync::mpsc;
@@ -32,7 +32,7 @@ pub struct ProviderHub {
 
 impl ProviderHub {
     pub fn from_config(cfg: &ProvidersConfig) -> Result<Self, MarinError> {
-        let http = build_streaming_http_client()?;
+        let http = build_api_http_client()?;
         let youtube = cfg
             .youtube_api_key
             .clone()

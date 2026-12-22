@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use marin_common::{ChannelId, GuildId, MarinError};
 use serenity::model::id::{ChannelId as SerenityChannelId, GuildId as SerenityGuildId};
-use songbird::tracks::TrackHandle;
+use songbird::tracks::{TrackHandle, TrackState};
 use songbird::{Event, EventContext, EventHandler as SongbirdEventHandler, Songbird, TrackEvent};
 use tokio::sync::{mpsc, Mutex};
 
@@ -84,12 +84,29 @@ impl SongbirdEventHandler for TrackEndNotifier {
     }
 }
 
+struct TrackErrorLogger {
+    guild_id: GuildId,
+}
+
+#[async_trait]
+impl SongbirdEventHandler for TrackErrorLogger {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::Track(tracks) = ctx {
+            for (state, _) in *tracks {
+                tracing::warn!(guild_id = %self.guild_id, mode = ?state.playing, pos = ?state.position, "songbird track error event");
+            }
+        }
+        None
+    }
+}
+
 /// Production voice backend backed by Songbird (with native Discord DAVE/E2EE support).
 pub struct SongbirdVoiceBackend {
     manager: Arc<Songbird>,
     pipeline: AudioPipeline,
     channels: DashMap<GuildId, ChannelId>,
     tracks: DashMap<GuildId, TrackHandle>,
+    active_sources: DashMap<GuildId, (PlayableSource, u8, AudioFilterConfig)>,
     play_generations: Arc<DashMap<GuildId, u64>>,
     track_end_tx: Option<mpsc::Sender<GuildId>>,
 }
@@ -102,6 +119,7 @@ impl SongbirdVoiceBackend {
             pipeline: AudioPipeline::new(http_client, ffmpeg_path),
             channels: DashMap::new(),
             tracks: DashMap::new(),
+            active_sources: DashMap::new(),
             play_generations: Arc::new(DashMap::new()),
             track_end_tx: None,
         })
@@ -111,6 +129,11 @@ impl SongbirdVoiceBackend {
     pub fn with_track_end_sender(mut self, tx: mpsc::Sender<GuildId>) -> Self {
         self.track_end_tx = Some(tx);
         self
+    }
+
+    pub async fn current_track_state(&self, guild_id: GuildId) -> Option<TrackState> {
+        let handle = self.tracks.get(&guild_id).map(|e| e.clone())?;
+        handle.get_info().await.ok()
     }
 
     fn bump_generation(&self, guild_id: GuildId) -> u64 {
@@ -139,6 +162,7 @@ impl VoiceBackend for SongbirdVoiceBackend {
 
     async fn leave(&self, guild_id: GuildId) -> Result<(), MarinError> {
         self.play_generations.remove(&guild_id);
+        self.active_sources.remove(&guild_id);
         let s_guild = SerenityGuildId::new(guild_id.get());
         if let Some((_, handle)) = self.tracks.remove(&guild_id) {
             let _ = handle.stop();
@@ -168,6 +192,10 @@ impl VoiceBackend for SongbirdVoiceBackend {
             handler.play_only_input(input)
         };
         let _ = handle.set_volume(clamp_volume_gain(volume));
+        let _ = handle.add_event(
+            Event::Track(TrackEvent::Error),
+            TrackErrorLogger { guild_id },
+        );
         if let Some(ref tx) = self.track_end_tx {
             let _ = handle.add_event(
                 Event::Track(TrackEvent::End),
@@ -179,6 +207,8 @@ impl VoiceBackend for SongbirdVoiceBackend {
                 },
             );
         }
+        self.active_sources
+            .insert(guild_id, (source, volume, filter));
         self.tracks.insert(guild_id, handle);
         Ok(())
     }
@@ -205,6 +235,7 @@ impl VoiceBackend for SongbirdVoiceBackend {
 
     async fn stop(&self, guild_id: GuildId) -> Result<(), MarinError> {
         let _ = self.bump_generation(guild_id);
+        self.active_sources.remove(&guild_id);
         if let Some((_, handle)) = self.tracks.remove(&guild_id) {
             let _ = handle.stop();
         }
@@ -212,6 +243,9 @@ impl VoiceBackend for SongbirdVoiceBackend {
     }
 
     async fn set_volume(&self, guild_id: GuildId, volume: u8) -> Result<(), MarinError> {
+        if let Some(mut entry) = self.active_sources.get_mut(&guild_id) {
+            entry.1 = volume;
+        }
         if let Some(handle) = self.tracks.get(&guild_id) {
             handle
                 .set_volume(clamp_volume_gain(volume))
@@ -228,11 +262,52 @@ impl VoiceBackend for SongbirdVoiceBackend {
             .get(&guild_id)
             .map(|entry| entry.clone())
             .ok_or_else(|| MarinError::NotFound("no active track".into()))?;
-        handle
+        if handle
             .seek_async(Duration::from_millis(position_ms))
             .await
-            .map(|_| ())
-            .map_err(|err| MarinError::AudioUnsupported(format!("seek failed: {err}")))
+            .is_ok()
+        {
+            return Ok(());
+        }
+
+        // Fallback for non-seekable HTTP streams: restart via FFmpeg with fast -ss offset.
+        let (source, volume, filter) = self
+            .active_sources
+            .get(&guild_id)
+            .map(|entry| entry.clone())
+            .ok_or_else(|| {
+                MarinError::AudioUnsupported("seeking is not supported for this stream".into())
+            })?;
+        let s_guild = SerenityGuildId::new(guild_id.get());
+        let call = self.manager.get(s_guild).ok_or_else(|| {
+            MarinError::VoiceConnection("not connected to a voice channel".into())
+        })?;
+        let input = self
+            .pipeline
+            .build_input_at_offset(&source, filter, position_ms)?;
+        let generation = self.bump_generation(guild_id);
+        let new_handle = {
+            let mut handler = call.lock().await;
+            handler.play_only_input(input)
+        };
+        let _ = new_handle.set_volume(clamp_volume_gain(volume));
+        let _ = new_handle.add_event(
+            Event::Track(TrackEvent::Error),
+            TrackErrorLogger { guild_id },
+        );
+        if let Some(ref tx) = self.track_end_tx {
+            let _ = new_handle.add_event(
+                Event::Track(TrackEvent::End),
+                TrackEndNotifier {
+                    guild_id,
+                    generation,
+                    generations: Arc::clone(&self.play_generations),
+                    tx: tx.clone(),
+                },
+            );
+        }
+        self.tracks.insert(guild_id, new_handle);
+        Ok(())
     }
 
     fn is_connected(&self, guild_id: GuildId) -> bool {

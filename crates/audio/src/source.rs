@@ -37,14 +37,25 @@ pub fn clamp_volume_gain(volume_percent: u8) -> f32 {
     f32::from(volume_percent.min(200)) / 100.0
 }
 
-/// Builds a shared HTTP client with bounded timeouts for authorized audio streaming.
+/// Builds a shared HTTP client with bounded connect & read timeouts for uninterrupted
+/// audio streaming (no total-request timeout that would cut off tracks after 30s).
 pub fn build_streaming_http_client() -> Result<Client, MarinError> {
     Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .timeout(HTTP_READ_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
         .user_agent(concat!("MARIN-BOT/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|err| MarinError::Internal(format!("failed to build HTTP client: {err}")))
+}
+
+/// Builds a shared HTTP client with bounded connect and total timeouts for API requests.
+pub fn build_api_http_client() -> Result<Client, MarinError> {
+    Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(Duration::from_secs(20))
+        .user_agent(concat!("MARIN-BOT/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| MarinError::Internal(format!("failed to build API HTTP client: {err}")))
 }
 
 /// Resolves an authorized [`PlayableSource`] into a Songbird [`Input`].
@@ -92,6 +103,50 @@ impl AudioPipeline {
         }
     }
 
+    pub fn build_input_at_offset(
+        &self,
+        source: &PlayableSource,
+        filter: AudioFilterConfig,
+        position_ms: u64,
+    ) -> Result<Input, MarinError> {
+        let mut cmd = std::process::Command::new(&self.ffmpeg_path);
+        cmd.args(["-hide_banner", "-loglevel", "error"]);
+        if position_ms > 0 {
+            let secs = position_ms / 1_000;
+            let ms = position_ms % 1_000;
+            cmd.args(["-ss", &format!("{secs}.{ms:03}")]);
+        }
+        cmd.arg("-i");
+        match source {
+            PlayableSource::LocalFile(path) => {
+                if !path.is_file() {
+                    return Err(MarinError::NotFound(format!(
+                        "audio file does not exist: {}",
+                        path.display()
+                    )));
+                }
+                cmd.arg(path);
+            }
+            PlayableSource::HttpUrl(url) => {
+                let safe_url = validate_public_http_url(url.as_str())?;
+                cmd.arg(safe_url.as_str());
+            }
+        }
+        if let Some(graph) = filter.ffmpeg_filter_graph() {
+            cmd.args(["-af", &graph]);
+        }
+        cmd.args(["-f", "wav", "-ar", "48000", "-ac", "2", "pipe:1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let child = cmd
+            .spawn()
+            .map_err(|err| MarinError::Internal(format!("failed to start ffmpeg: {err}")))?;
+
+        Ok(Input::from(ChildContainer::from(child)))
+    }
+
     fn build_filtered_input(
         &self,
         source: &PlayableSource,
@@ -132,8 +187,6 @@ impl AudioPipeline {
         let child = cmd
             .spawn()
             .map_err(|err| MarinError::Internal(format!("failed to start ffmpeg: {err}")))?;
-
-        // ChildContainer wraps stdout in ReadOnlySource and kills/reaps ffmpeg on Drop.
         Ok(Input::from(ChildContainer::from(child)))
     }
 }
