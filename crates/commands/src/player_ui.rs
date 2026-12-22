@@ -69,7 +69,7 @@ pub fn build_now_playing_embed(snap: &SessionSnapshot) -> CreateEmbed {
         return embed
             .title("Nothing Playing")
             .description(
-                "Use `/play` to add an authorized audio track or import playlist metadata.",
+                "Use `/mplay` to add an authorized audio track or import playlist metadata.",
             )
             .color(MARIN_WARN_COLOR);
     };

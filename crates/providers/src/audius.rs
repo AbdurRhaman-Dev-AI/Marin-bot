@@ -34,10 +34,16 @@ impl AudiusProvider {
     }
 
     fn map_track(&self, item: AudiusTrack, requested_by: UserId) -> Track {
-        let stream_url = format!(
-            "{}/tracks/{}/stream?app_name={}",
-            self.api_base_url, item.id, self.app_name
-        );
+        let stream_url = item
+            .stream
+            .and_then(|s| s.url)
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "{}/tracks/{}/stream?app_name={}",
+                    self.api_base_url, item.id, self.app_name
+                )
+            });
         let source_url = item.permalink.map_or_else(
             || format!("https://audius.co/tracks/{}", item.id),
             |p| {
@@ -107,6 +113,7 @@ impl AudioSourceProvider for AudiusProvider {
         Ok(body
             .data
             .into_iter()
+            .filter(|t| t.is_streamable != Some(false))
             .take(limit)
             .map(|t| self.map_track(t, requested_by))
             .collect())
@@ -144,8 +151,15 @@ struct AudiusTrack {
     title: String,
     duration: Option<u64>,
     permalink: Option<String>,
+    is_streamable: Option<bool>,
+    stream: Option<AudiusStream>,
     user: Option<AudiusUser>,
     artwork: Option<AudiusArtwork>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AudiusStream {
+    url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

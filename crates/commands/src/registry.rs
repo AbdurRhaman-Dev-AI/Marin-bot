@@ -1,6 +1,7 @@
 use serenity::all::{CommandOptionType, CreateCommand, CreateCommandOption};
 
-/// Builds the complete MARIN BOT slash command definitions for Discord registration.
+/// Builds the complete MARIN BOT slash command definitions using short, clash-free
+/// `/m...` names so other Discord music bots never intercept MARIN BOT commands.
 pub fn all_slash_commands() -> Vec<CreateCommand> {
     let mut commands = build_playback_commands();
     commands.push(build_queue_command());
@@ -11,34 +12,32 @@ pub fn all_slash_commands() -> Vec<CreateCommand> {
 
 fn build_playback_commands() -> Vec<CreateCommand> {
     vec![
-        CreateCommand::new("play")
-            .description(
-                "Play an authorized audio link, local track, or search/import playlist metadata",
-            )
+        CreateCommand::new("mplay")
+            .description("Play a song, direct audio link, or import playlist metadata")
             .add_option(
                 CreateCommandOption::new(
                     CommandOptionType::String,
                     "query",
-                    "Track URL, playlist URL, or search query",
+                    "Song name, direct audio URL, or playlist URL",
                 )
                 .required(true),
             ),
-        CreateCommand::new("search")
-            .description("Search supported music providers for tracks")
+        CreateCommand::new("msearch")
+            .description("Search authorized music providers for tracks")
             .add_option(
                 CreateCommandOption::new(CommandOptionType::String, "query", "Search keywords")
                     .required(true),
             ),
-        CreateCommand::new("pause").description("Pause the currently playing track"),
-        CreateCommand::new("resume").description("Resume playback of the paused track"),
-        CreateCommand::new("skip").description("Skip the currently playing track"),
-        CreateCommand::new("stop").description("Stop playback and clear the current player state"),
-        CreateCommand::new("leave").description("Disconnect MARIN BOT from the voice channel"),
-        CreateCommand::new("join").description("Join your current voice channel"),
-        CreateCommand::new("nowplaying").description("Show the interactive Now Playing player"),
-        CreateCommand::new("restart")
+        CreateCommand::new("mpause").description("Pause the currently playing track"),
+        CreateCommand::new("mresume").description("Resume playback of the paused track"),
+        CreateCommand::new("mskip").description("Skip the currently playing track"),
+        CreateCommand::new("mstop").description("Stop playback and clear the queue"),
+        CreateCommand::new("mleave").description("Disconnect MARIN BOT from the voice channel"),
+        CreateCommand::new("mjoin").description("Join your current voice channel"),
+        CreateCommand::new("mnow").description("Show the interactive Now Playing player"),
+        CreateCommand::new("mrestart")
             .description("Restart the currently playing track from the beginning"),
-        CreateCommand::new("seek")
+        CreateCommand::new("mseek")
             .description("Seek to a position in the current track (when supported)")
             .add_option(
                 CreateCommandOption::new(
@@ -49,7 +48,7 @@ fn build_playback_commands() -> Vec<CreateCommand> {
                 .min_int_value(0)
                 .required(true),
             ),
-        CreateCommand::new("volume")
+        CreateCommand::new("mvol")
             .description("Set the playback volume for this server (0-200%)")
             .add_option(
                 CreateCommandOption::new(
@@ -61,7 +60,7 @@ fn build_playback_commands() -> Vec<CreateCommand> {
                 .max_int_value(200)
                 .required(true),
             ),
-        CreateCommand::new("playnext")
+        CreateCommand::new("mnext")
             .description("Queue a track immediately after the current track")
             .add_option(
                 CreateCommandOption::new(
@@ -76,7 +75,7 @@ fn build_playback_commands() -> Vec<CreateCommand> {
 
 fn build_mode_and_utility_commands() -> Vec<CreateCommand> {
     vec![
-        CreateCommand::new("repeat")
+        CreateCommand::new("mrepeat")
             .description("Set queue repeat mode")
             .add_option(
                 CreateCommandOption::new(CommandOptionType::String, "mode", "Repeat mode")
@@ -85,8 +84,8 @@ fn build_mode_and_utility_commands() -> Vec<CreateCommand> {
                     .add_string_choice("Entire Queue", "queue")
                     .required(true),
             ),
-        CreateCommand::new("shuffle").description("Toggle or shuffle the current server queue"),
-        CreateCommand::new("autoplay")
+        CreateCommand::new("mshuffle").description("Toggle or shuffle the current server queue"),
+        CreateCommand::new("mautoplay")
             .description("Enable or disable autoplay using authorized recommendations")
             .add_option(
                 CreateCommandOption::new(
@@ -96,8 +95,8 @@ fn build_mode_and_utility_commands() -> Vec<CreateCommand> {
                 )
                 .required(true),
             ),
-        CreateCommand::new("random").description("Select and play a random track from the queue"),
-        CreateCommand::new("filter")
+        CreateCommand::new("mrandom").description("Select and play a random track from the queue"),
+        CreateCommand::new("mfilter")
             .description("Apply or disable an audio filter preset")
             .add_option(
                 CreateCommandOption::new(
@@ -113,7 +112,7 @@ fn build_mode_and_utility_commands() -> Vec<CreateCommand> {
                 .add_string_choice("Normalize", "normalize")
                 .required(true),
             ),
-        CreateCommand::new("djrole")
+        CreateCommand::new("mdj")
             .description("Configure or clear the server DJ role (admin only)")
             .add_option(
                 CreateCommandOption::new(
@@ -123,18 +122,19 @@ fn build_mode_and_utility_commands() -> Vec<CreateCommand> {
                 )
                 .required(false),
             ),
-        CreateCommand::new("voteskip")
+        CreateCommand::new("mvoteskip")
             .description("Start or add your vote to skip the current track"),
-        CreateCommand::new("votestop").description("Start or add your vote to stop playback"),
-        CreateCommand::new("settings").description("View or update server music settings"),
-        CreateCommand::new("history").description("View recently played tracks"),
-        CreateCommand::new("stats").description("View server playback statistics"),
-        CreateCommand::new("ping").description("Check MARIN BOT latency and status"),
+        CreateCommand::new("mvotestop").description("Start or add your vote to stop playback"),
+        CreateCommand::new("msettings").description("View server music settings"),
+        CreateCommand::new("mhistory").description("View recently played tracks"),
+        CreateCommand::new("mstats").description("View server playback statistics"),
+        CreateCommand::new("mping").description("Check MARIN BOT latency and status"),
+        CreateCommand::new("mhelp").description("Show all MARIN BOT commands and quick tips"),
     ]
 }
 
 fn build_queue_command() -> CreateCommand {
-    CreateCommand::new("queue")
+    CreateCommand::new("mqueue")
         .description("Manage this server's playback queue")
         .add_option(
             CreateCommandOption::new(
@@ -210,7 +210,7 @@ fn build_queue_command() -> CreateCommand {
 
 fn build_playlist_command() -> CreateCommand {
     let mut cmd =
-        CreateCommand::new("playlist").description("Create, manage, and play saved playlists");
+        CreateCommand::new("mplaylist").description("Create, manage, and play saved playlists");
     for sub in playlist_manage_subcommands() {
         cmd = cmd.add_option(sub);
     }
@@ -340,37 +340,42 @@ mod tests {
             assert_ne!(name, "");
             assert!(!desc.is_empty(), "empty description for /{name}");
             assert!(desc.len() <= 100, "description too long for /{name}");
+            assert!(
+                name.starts_with('m'),
+                "expected clash-free m-prefixed command name, got /{name}"
+            );
             assert!(names.insert(name.to_owned()), "duplicate command /{name}");
         }
 
         for expected in [
-            "play",
-            "search",
-            "pause",
-            "resume",
-            "skip",
-            "stop",
-            "leave",
-            "join",
-            "nowplaying",
-            "restart",
-            "seek",
-            "volume",
-            "queue",
-            "playnext",
-            "repeat",
-            "shuffle",
-            "autoplay",
-            "random",
-            "filter",
-            "playlist",
-            "djrole",
-            "voteskip",
-            "votestop",
-            "settings",
-            "history",
-            "stats",
-            "ping",
+            "mplay",
+            "msearch",
+            "mpause",
+            "mresume",
+            "mskip",
+            "mstop",
+            "mleave",
+            "mjoin",
+            "mnow",
+            "mrestart",
+            "mseek",
+            "mvol",
+            "mqueue",
+            "mnext",
+            "mrepeat",
+            "mshuffle",
+            "mautoplay",
+            "mrandom",
+            "mfilter",
+            "mplaylist",
+            "mdj",
+            "mvoteskip",
+            "mvotestop",
+            "msettings",
+            "mhistory",
+            "mstats",
+            "mping",
+            "mhelp",
         ] {
             assert!(names.contains(expected), "missing command /{expected}");
         }

@@ -66,7 +66,7 @@ impl CommandDispatcher {
         }
 
         match ctx.command_name.as_str() {
-            "ping" => {
+            "ping" | "mping" => {
                 let snap = self.metrics.snapshot();
                 let desc = format!(
                     "{}\nUptime: `{}s` • Active servers: `{}`",
@@ -83,7 +83,7 @@ impl CommandDispatcher {
                     true,
                 )
             }
-            "djrole" | "settings" if !ctx.is_admin => {
+            "djrole" | "mdj" | "settings" | "msettings" if !ctx.is_admin => {
                 CommandReply::error(&MarinError::Forbidden("administrator role required".into()))
             }
             _ => CommandReply::embed(

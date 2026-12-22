@@ -108,6 +108,7 @@ impl<V: VoiceBackend> MusicManager<V> {
                         %channel_id,
                         attempt,
                         delay_ms = delay.as_millis(),
+                        error = %err,
                         "transient voice join error; retrying"
                     );
                     last_err = Some(err);

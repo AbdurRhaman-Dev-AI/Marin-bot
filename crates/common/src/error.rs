@@ -70,8 +70,12 @@ impl MarinError {
             Self::ProviderUnavailable { .. } => {
                 "The music provider is temporarily unavailable. Please try again in a moment.".to_owned()
             }
-            Self::AudioUnsupported(_) => {
-                "This track's metadata is available, but its audio cannot be streamed directly through an authorized audio source.".to_owned()
+            Self::AudioUnsupported(reason) => {
+                if reason.trim().is_empty() {
+                    "This track's metadata is available, but its audio cannot be streamed directly through an authorized audio source.".to_owned()
+                } else {
+                    reason.clone()
+                }
             }
             Self::VoiceConnection(_) => {
                 "MARIN BOT could not connect to the voice channel. Please verify voice permissions and try again.".to_owned()
@@ -139,5 +143,22 @@ mod tests {
         assert!(!MarinError::Forbidden("missing dj role".into()).is_retryable());
         assert!(!MarinError::QueueFull { max_size: 100 }.is_retryable());
         assert!(!MarinError::AudioUnsupported("metadata only".into()).is_retryable());
+    }
+
+    #[test]
+    fn audio_unsupported_preserves_safe_message() {
+        let specific = MarinError::AudioUnsupported(
+            "YouTube audio playback is not permitted. Try searching by song name instead.".into(),
+        );
+        assert_eq!(
+            specific.user_message(),
+            "YouTube audio playback is not permitted. Try searching by song name instead."
+        );
+
+        let empty = MarinError::AudioUnsupported("   ".into());
+        assert_eq!(
+            empty.user_message(),
+            "This track's metadata is available, but its audio cannot be streamed directly through an authorized audio source."
+        );
     }
 }

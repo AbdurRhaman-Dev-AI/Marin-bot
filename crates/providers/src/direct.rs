@@ -26,6 +26,12 @@ impl DirectAudioProvider {
     pub async fn resolve_url(&self, url: &Url, requested_by: UserId) -> Result<Track, MarinError> {
         let safe_url = validate_public_http_url(url.as_str())?;
 
+        if let Some(service) = is_unsupported_streaming_webpage(&safe_url) {
+            return Err(MarinError::AudioUnsupported(format!(
+                "{service} web links cannot be streamed directly. Try searching by song name instead (for example `/mplay query: <song name>`), or paste a direct audio file link (.mp3, .ogg, .wav, .flac)."
+            )));
+        }
+
         if self.verify_content_type {
             self.check_remote_audio_header(&safe_url).await?;
         }
@@ -61,9 +67,16 @@ impl DirectAudioProvider {
             })?;
 
         if !resp.status().is_success() {
-            return Err(MarinError::NotFound(format!(
-                "direct audio URL returned HTTP {}",
-                resp.status()
+            if matches!(
+                resp.status(),
+                reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::FORBIDDEN
+            ) && has_audio_extension(url)
+            {
+                return Ok(());
+            }
+            return Err(MarinError::AudioUnsupported(format!(
+                "That link could not be loaded (HTTP {}). Try searching by song name with `/mplay query: <song name>` or paste a direct public audio file URL (.mp3, .ogg, .wav, .flac).",
+                resp.status().as_u16()
             )));
         }
 
@@ -77,12 +90,24 @@ impl DirectAudioProvider {
                 || lower.starts_with("application/ogg")
                 || lower.starts_with("application/octet-stream");
             if !is_audio && !has_audio_extension(url) {
-                return Err(MarinError::AudioUnsupported(format!(
-                    "unsupported content type: {ct}"
-                )));
+                return Err(MarinError::AudioUnsupported(
+                    "That link points to a web page rather than a direct audio stream. Try searching by song name (for example `/mplay query: <song name>`) or paste a direct audio file URL (.mp3, .ogg, .wav, .flac).".into(),
+                ));
             }
         }
         Ok(())
+    }
+}
+
+fn is_unsupported_streaming_webpage(url: &Url) -> Option<&'static str> {
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    match host.as_str() {
+        "spotify.com" | "open.spotify.com" | "play.spotify.com" => Some("Spotify"),
+        "soundcloud.com" | "m.soundcloud.com" | "on.soundcloud.com" => Some("SoundCloud"),
+        "music.apple.com" | "podcasts.apple.com" => Some("Apple Music"),
+        "deezer.com" | "www.deezer.com" => Some("Deezer"),
+        "tidal.com" | "listen.tidal.com" => Some("TIDAL"),
+        _ => None,
     }
 }
 
@@ -108,5 +133,33 @@ fn derive_title_from_url(url: &Url) -> String {
         "Direct Audio Stream".to_owned()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_streaming_service_webpages_with_clear_message() {
+        let provider = DirectAudioProvider::new(Client::new(), true);
+        let spotify = Url::parse("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC")
+            .expect("spotify url");
+        let err = provider
+            .resolve_url(&spotify, UserId::from(1))
+            .await
+            .expect_err("spotify should fail");
+        assert!(matches!(err, MarinError::AudioUnsupported(_)));
+        assert!(err.user_message().contains("Spotify"));
+        assert!(err.user_message().contains("/mplay query:"));
+
+        let soundcloud = Url::parse("https://soundcloud.com/artist/track").expect("soundcloud url");
+        let err = provider
+            .resolve_url(&soundcloud, UserId::from(1))
+            .await
+            .expect_err("soundcloud should fail");
+        assert!(matches!(err, MarinError::AudioUnsupported(_)));
+        assert!(err.user_message().contains("SoundCloud"));
+        assert!(err.user_message().contains("/mplay query:"));
     }
 }

@@ -90,10 +90,14 @@ impl VoiceBackend for SongbirdVoiceBackend {
     async fn join(&self, guild_id: GuildId, channel_id: ChannelId) -> Result<(), MarinError> {
         let s_guild = SerenityGuildId::new(guild_id.get());
         let s_channel = SerenityChannelId::new(channel_id.get());
-        self.manager
-            .join(s_guild, s_channel)
-            .await
-            .map_err(|err| MarinError::VoiceConnection(format!("failed to join channel: {err}")))?;
+        if let Err(err) = self.manager.join(s_guild, s_channel).await {
+            if err.should_leave_server() {
+                let _ = self.manager.leave(s_guild).await;
+            }
+            return Err(MarinError::VoiceConnection(format!(
+                "failed to join channel: {err}"
+            )));
+        }
         self.channels.insert(guild_id, channel_id);
         Ok(())
     }

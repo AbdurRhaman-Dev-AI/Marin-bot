@@ -213,8 +213,9 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
         guild_id: GuildId,
         input: &SlashInput,
     ) -> Result<RichReply, MarinError> {
-        match input.command_name.as_str() {
+        match normalize_command_name(&input.command_name) {
             "ping" => Ok(self.cmd_ping(input.locale)),
+            "help" => Ok(Self::cmd_help()),
             "join" => self.cmd_join(guild_id, input).await,
             "leave" => self.cmd_leave(guild_id, input).await,
             "play" => self.cmd_play(guild_id, input, false).await,
@@ -340,6 +341,22 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
         RichReply::success(translate(locale, MessageKey::PingTitle), desc, true)
     }
 
+    fn cmd_help() -> RichReply {
+        let desc = "\
+**Playback**\n\
+`/mplay <query>` • `/msearch <query>` • `/mnext <query>`\n\
+`/mjoin` • `/mleave` • `/mpause` • `/mresume` • `/mskip` • `/mstop`\n\
+`/mnow` • `/mrestart` • `/mseek <secs>` • `/mvol <0-200>`\n\n\
+**Queue & Modes**\n\
+`/mqueue view|remove|clear|shuffle|move|jump`\n\
+`/mrepeat <off|track|queue>` • `/mshuffle` • `/mautoplay` • `/mrandom` • `/mfilter`\n\n\
+**Playlists**\n\
+`/mplaylist create|save|delete|rename|add|remove|view|play|list`\n\n\
+**Server & Utility**\n\
+`/mdj [role]` • `/mvoteskip` • `/mvotestop` • `/msettings` • `/mhistory` • `/mstats` • `/mping`";
+        RichReply::info("MARIN BOT Commands", desc, true)
+    }
+
     async fn cmd_join(
         &self,
         guild_id: GuildId,
@@ -384,7 +401,6 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
             .user_voice_channel
             .ok_or_else(|| MarinError::Unauthorized("join a voice channel first".into()))?;
         let query = required_arg(&input.args, "query")?;
-        self.music.join(guild_id, vc).await?;
 
         let resolved = self
             .providers
@@ -398,6 +414,9 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
 
         match resolved {
             ResolvedQuery::SingleTrack(track) => {
+                if track.playable && !track.source_kind.is_metadata_only() {
+                    self.music.join(guild_id, vc).await?;
+                }
                 let outcome = if play_next {
                     self.music.play_next(guild_id, track).await?
                 } else {
@@ -419,6 +438,13 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
                 }
             }
             ResolvedQuery::Playlist(pl) => {
+                if pl
+                    .tracks
+                    .iter()
+                    .any(|t| t.playable && !t.source_kind.is_metadata_only())
+                {
+                    self.music.join(guild_id, vc).await?;
+                }
                 self.metrics.record_playlist_imported();
                 let batch = self
                     .music
@@ -438,6 +464,7 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
                         "no matching authorized tracks found".into(),
                     ));
                 };
+                self.music.join(guild_id, vc).await?;
                 let outcome = if play_next {
                     self.music.play_next(guild_id, first).await?
                 } else {
@@ -805,7 +832,7 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
             .await?;
         Ok(RichReply::info(
             "Audio Filter",
-            format!("Filter set to **{preset}** (applies on next track or `/restart`)."),
+            format!("Filter set to **{preset}** (applies on next track or `/mrestart`)."),
             false,
         ))
     }
@@ -994,7 +1021,7 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
                 if list.is_empty() {
                     return Ok(RichReply::info(
                         "Saved Playlists",
-                        "No saved playlists yet. Use `/playlist create` or `/playlist save`.",
+                        "No saved playlists yet. Use `/mplaylist create` or `/mplaylist save`.",
                         true,
                     ));
                 }
@@ -1215,6 +1242,40 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
             self.metrics.record_db_error();
             tracing::warn!(%guild_id, error = %err, "failed to record playback history");
         }
+    }
+}
+
+fn normalize_command_name(raw: &str) -> &str {
+    match raw {
+        "mplay" => "play",
+        "msearch" => "search",
+        "mnext" => "playnext",
+        "mpause" => "pause",
+        "mresume" => "resume",
+        "mskip" => "skip",
+        "mstop" => "stop",
+        "mjoin" => "join",
+        "mleave" => "leave",
+        "mnow" => "nowplaying",
+        "mrestart" => "restart",
+        "mseek" => "seek",
+        "mvol" => "volume",
+        "mqueue" => "queue",
+        "mrepeat" => "repeat",
+        "mshuffle" => "shuffle",
+        "mautoplay" => "autoplay",
+        "mrandom" => "random",
+        "mfilter" => "filter",
+        "mplaylist" => "playlist",
+        "mdj" => "djrole",
+        "mvoteskip" => "voteskip",
+        "mvotestop" => "votestop",
+        "msettings" => "settings",
+        "mhistory" => "history",
+        "mstats" => "stats",
+        "mping" => "ping",
+        "mhelp" => "help",
+        other => other,
     }
 }
 

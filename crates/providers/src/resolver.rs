@@ -36,7 +36,7 @@ impl ProviderHub {
             .youtube_api_key
             .clone()
             .map(|key| Arc::new(YouTubeMetadataProvider::new(http.clone(), key)));
-        let direct = DirectAudioProvider::new(http.clone(), false);
+        let direct = DirectAudioProvider::new(http.clone(), true);
         let local = cfg
             .allowed_local_audio_dir
             .clone()
@@ -69,8 +69,8 @@ impl ProviderHub {
         match parse_user_query(raw_query)? {
             ParsedQuery::YouTubeVideo { video_id, .. } => {
                 let yt = self.youtube.as_ref().ok_or_else(|| {
-                    MarinError::Config(
-                        "YOUTUBE_API_KEY is not configured for YouTube metadata lookup".into(),
+                    MarinError::AudioUnsupported(
+                        "YouTube audio playback is not permitted. Try searching by song name instead (for example `/mplay query: <song name>`) or paste a direct audio file URL (.mp3, .ogg, .wav, .flac).".into(),
                     )
                 })?;
                 let track = yt.fetch_track_metadata(&video_id, requested_by).await?;
@@ -78,8 +78,8 @@ impl ProviderHub {
             }
             ParsedQuery::YouTubePlaylist { playlist_id, .. } => {
                 let yt = self.youtube.as_ref().ok_or_else(|| {
-                    MarinError::Config(
-                        "YOUTUBE_API_KEY is not configured for YouTube playlist import".into(),
+                    MarinError::AudioUnsupported(
+                        "YouTube audio extraction is not permitted, and YOUTUBE_API_KEY is not configured for YouTube playlist metadata import. Try searching by song name (`/mplay query: <song name>`) or paste a direct audio file URL (.mp3, .ogg, .wav, .flac).".into(),
                     )
                 })?;
                 let result = yt
@@ -144,5 +144,50 @@ impl ProviderHub {
             }
         }
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn youtube_links_without_api_key_return_audio_unsupported_guidance() {
+        let cfg = ProvidersConfig {
+            youtube_api_key: None,
+            jamendo_client_id: None,
+            audius_app_name: "marin-bot".into(),
+            allowed_local_audio_dir: None,
+            ffmpeg_path: "ffmpeg".into(),
+        };
+        let hub = ProviderHub::from_config(&cfg).expect("hub");
+
+        let video_err = hub
+            .resolve_play_query(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                UserId::from(1),
+                50,
+                None,
+            )
+            .await
+            .expect_err("video should fail without api key");
+        assert!(matches!(video_err, MarinError::AudioUnsupported(_)));
+        assert!(video_err.user_message().contains("YouTube audio playback"));
+        assert!(!video_err
+            .user_message()
+            .contains("unexpected internal error"));
+
+        let pl_err = hub
+            .resolve_play_query(
+                "https://www.youtube.com/playlist?list=PL12345_abc",
+                UserId::from(1),
+                50,
+                None,
+            )
+            .await
+            .expect_err("playlist should fail without api key");
+        assert!(matches!(pl_err, MarinError::AudioUnsupported(_)));
+        assert!(pl_err.user_message().contains("YOUTUBE_API_KEY"));
+        assert!(!pl_err.user_message().contains("unexpected internal error"));
     }
 }

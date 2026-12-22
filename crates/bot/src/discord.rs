@@ -5,7 +5,10 @@ use std::time::Duration;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use marin_audio::{ReconnectPolicy, SongbirdVoiceBackend};
-use marin_commands::{all_slash_commands, MarinApp, MemberAccess, RichReply, SlashInput};
+use marin_commands::{
+    all_slash_commands, check_bot_voice_permissions, BotVoicePermissions, MarinApp, MemberAccess,
+    RichReply, SlashInput,
+};
 use marin_common::{ChannelId, GuildId, MessageId, UserId};
 use marin_config::AppConfig;
 use marin_database::{DataStore, InMemoryStore, MongoStore};
@@ -14,10 +17,10 @@ use marin_music::MusicManager;
 use marin_playlists::PlaylistService;
 use marin_providers::ProviderHub;
 use serenity::all::{
-    Client, Command, CommandDataOption, CommandDataOptionValue, CommandInteraction, Context,
-    CreateInteractionResponse, CreateInteractionResponseMessage, EventHandler, GatewayIntents,
-    Guild, GuildId as SerenityGuildId, Interaction, Permissions, Ready, ResumedEvent, RoleId,
-    UnavailableGuild, VoiceState,
+    ChannelId as SerenityChannelId, Client, Command, CommandDataOption, CommandDataOptionValue,
+    CommandInteraction, Context, CreateInteractionResponse, CreateInteractionResponseMessage,
+    EditInteractionResponse, EventHandler, GatewayIntents, Guild, GuildId as SerenityGuildId,
+    Interaction, Permissions, Ready, ResumedEvent, RoleId, UnavailableGuild, VoiceState,
 };
 use songbird::SerenityInit;
 
@@ -182,6 +185,12 @@ impl<S: DataStore + 'static> EventHandler for MarinEventHandler<S> {
                 let Some(gid) = comp.guild_id else {
                     return;
                 };
+                tracing::info!(
+                    guild_id = gid.get(),
+                    user_id = comp.user.id.get(),
+                    button = %comp.data.custom_id,
+                    "button interaction received"
+                );
                 let is_admin = comp
                     .member
                     .as_ref()
@@ -213,6 +222,28 @@ impl<S: DataStore + 'static> EventHandler for MarinEventHandler<S> {
 
 impl<S: DataStore + 'static> MarinEventHandler<S> {
     async fn handle_command_interaction(&self, ctx: Context, command: CommandInteraction) {
+        let cmd_name = command.data.name.clone();
+        tracing::info!(
+            command = %cmd_name,
+            guild_id = ?command.guild_id.map(SerenityGuildId::get),
+            user_id = command.user.id.get(),
+            "slash command received"
+        );
+
+        let is_instant = matches!(
+            cmd_name.as_str(),
+            "mping" | "mhelp" | "msettings" | "mhistory" | "mstats" | "ping" | "help"
+        );
+        // Immediately acknowledge slower voice/provider/DB commands so Discord never times out.
+        let deferred = if is_instant {
+            false
+        } else if let Err(err) = command.defer(&ctx.http).await {
+            tracing::warn!(command = %cmd_name, error = %err, "failed to defer interaction");
+            false
+        } else {
+            true
+        };
+
         let is_admin = command
             .member
             .as_ref()
@@ -232,12 +263,25 @@ impl<S: DataStore + 'static> MarinEventHandler<S> {
             )
             .await;
 
+        if matches!(
+            cmd_name.as_str(),
+            "mjoin" | "join" | "mplay" | "play" | "mnext" | "playnext"
+        ) {
+            if let (Some(gid), Some(vc_id)) = (command.guild_id, access.user_voice_channel) {
+                if let Some(warn_reply) = self.check_bot_voice_access(&ctx, gid, vc_id).await {
+                    self.send_command_reply(&ctx, &command, &cmd_name, deferred, warn_reply)
+                        .await;
+                    return;
+                }
+            }
+        }
+
         let (subcommand, args) = extract_command_options(&command.data.options);
         let input = SlashInput {
             guild_id: command.guild_id.map(|id| GuildId::from(id.get())),
             channel_id: ChannelId::from(command.channel_id.get()),
             user_id: UserId::from(command.user.id.get()),
-            command_name: command.data.name.clone(),
+            command_name: cmd_name.clone(),
             subcommand,
             args,
             access,
@@ -246,18 +290,47 @@ impl<S: DataStore + 'static> MarinEventHandler<S> {
         };
 
         let reply = self.app.handle_slash(&input).await;
-        let is_player = reply.is_player_message;
-        let msg = reply_to_message(reply);
+        self.send_command_reply(&ctx, &command, &cmd_name, deferred, reply)
+            .await;
+    }
 
+    async fn send_command_reply(
+        &self,
+        ctx: &Context,
+        command: &CommandInteraction,
+        cmd_name: &str,
+        deferred: bool,
+        reply: RichReply,
+    ) {
+        let is_player = reply.is_player_message;
+
+        if deferred {
+            let edit = reply_to_edit(reply);
+            match command.edit_response(&ctx.http, edit).await {
+                Ok(sent) => {
+                    if is_player {
+                        if let Some(gid) = command.guild_id {
+                            self.app.record_player_message(
+                                GuildId::from(gid.get()),
+                                ChannelId::from(sent.channel_id.get()),
+                                MessageId::from(sent.id.get()),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(command = %cmd_name, error = %err, "failed to edit deferred response");
+                }
+            }
+            return;
+        }
+
+        let msg = reply_to_message(reply);
         if let Err(err) = command
             .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
             .await
         {
-            tracing::warn!(
-                command = %command.data.name,
-                error = %err,
-                "failed to send interaction response"
-            );
+            tracing::warn!(command = %cmd_name, error = %err, "failed to send interaction response");
             return;
         }
 
@@ -272,6 +345,96 @@ impl<S: DataStore + 'static> MarinEventHandler<S> {
             }
         }
     }
+
+    async fn check_bot_voice_access(
+        &self,
+        ctx: &Context,
+        gid: SerenityGuildId,
+        vc_id: ChannelId,
+    ) -> Option<RichReply> {
+        let bot_id = ctx.cache.current_user().id;
+        let s_vc = SerenityChannelId::new(vc_id.get());
+
+        let (cached_channel, cached_member, cached_perms) =
+            ctx.cache.guild(gid).map_or((None, None, None), |guild| {
+                let ch = guild.channels.get(&s_vc).cloned();
+                let mem = guild.members.get(&bot_id).cloned();
+                let perms = match (ch.as_ref(), mem.as_ref()) {
+                    (Some(c), Some(m)) => Some(guild.user_permissions_in(c, m)),
+                    _ => None,
+                };
+                (ch, mem, perms)
+            });
+
+        let bot_perms = if let Some(perms) = cached_perms {
+            BotVoicePermissions {
+                can_view: perms.view_channel(),
+                can_connect: perms.connect(),
+                can_speak: perms.speak(),
+            }
+        } else if let Some(ch) = cached_channel {
+            let member = if cached_member.is_some() {
+                cached_member
+            } else {
+                gid.member(&ctx.http, bot_id).await.ok()
+            };
+            let m = member?;
+            let perms = ctx
+                .cache
+                .guild(gid)
+                .map(|guild| guild.user_permissions_in(&ch, &m))?;
+            BotVoicePermissions {
+                can_view: perms.view_channel(),
+                can_connect: perms.connect(),
+                can_speak: perms.speak(),
+            }
+        } else {
+            match ctx.http.get_channel(s_vc).await {
+                Ok(_) => return None,
+                Err(_) => BotVoicePermissions {
+                    can_view: false,
+                    can_connect: false,
+                    can_speak: false,
+                },
+            }
+        };
+
+        if check_bot_voice_permissions(&bot_perms).is_ok() {
+            return None;
+        }
+
+        let mut missing = Vec::new();
+        if !bot_perms.can_view {
+            missing.push("View Channel");
+        }
+        if !bot_perms.can_connect {
+            missing.push("Connect");
+        }
+        if !bot_perms.can_speak {
+            missing.push("Speak");
+        }
+        let missing_list = missing.join(", ");
+
+        Some(RichReply::warn(
+            "Missing Voice Channel Permissions",
+            format!(
+                "MARIN BOT cannot join <#{}> because it is missing: **{missing_list}**.\n\nPlease edit that voice channel's permissions to allow **MARIN BOT** (`View Channel`, `Connect`, and `Speak`), or join an open voice channel and try again.",
+                vc_id.get()
+            ),
+            true,
+        ))
+    }
+}
+
+fn reply_to_edit(reply: RichReply) -> EditInteractionResponse {
+    let mut edit = EditInteractionResponse::new().components(reply.components);
+    if let Some(content) = reply.content {
+        edit = edit.content(content);
+    }
+    if let Some(embed) = reply.embed {
+        edit = edit.embed(embed);
+    }
+    edit
 }
 
 fn reply_to_message(reply: RichReply) -> CreateInteractionResponseMessage {
@@ -345,7 +508,11 @@ pub async fn build_discord_client(
         voice_backend,
         Arc::clone(&metrics),
         config.playback.clone(),
-        ReconnectPolicy::default(),
+        ReconnectPolicy {
+            max_attempts: 2,
+            base_delay_ms: 250,
+            max_delay_ms: 1_000,
+        },
     ));
     let providers = Arc::new(
         ProviderHub::from_config(&config.providers)
