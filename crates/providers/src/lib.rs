@@ -9,6 +9,7 @@ pub mod direct;
 pub mod jamendo;
 pub mod local;
 pub mod resolver;
+pub mod spotify;
 pub mod traits;
 pub mod url_parser;
 pub mod youtube;
@@ -18,6 +19,7 @@ pub use direct::DirectAudioProvider;
 pub use jamendo::JamendoProvider;
 pub use local::LocalAudioProvider;
 pub use resolver::{ProviderHub, ResolvedQuery};
+pub use spotify::SpotifyMetadataProvider;
 pub use traits::{
     AudioSourceProvider, ImportProgress, MetadataProvider, PlaylistImportResult, UnavailableTrack,
 };

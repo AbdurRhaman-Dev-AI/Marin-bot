@@ -648,9 +648,11 @@ fn resolve_playable_source(track: &Track) -> Result<PlayableSource, MarinError> 
             let raw = track.stream_url.as_deref().unwrap_or(&track.source_url);
             PlayableSource::from_public_url(raw)
         }
-        TrackSourceKind::YouTubeMetadataOnly => Err(MarinError::AudioUnsupported(
-            "YouTube audio extraction is not permitted".into(),
-        )),
+        TrackSourceKind::YouTubeMetadataOnly | TrackSourceKind::SpotifyMetadataOnly => {
+            Err(MarinError::AudioUnsupported(
+                "Direct audio extraction from this platform is not permitted".into(),
+            ))
+        }
     }
 }
 

@@ -53,6 +53,8 @@ pub struct DatabaseConfig {
 #[derive(Debug, Clone)]
 pub struct ProvidersConfig {
     pub youtube_api_key: Option<SecretString>,
+    pub spotify_client_id: Option<SecretString>,
+    pub spotify_client_secret: Option<SecretString>,
     pub jamendo_client_id: Option<SecretString>,
     pub audius_app_name: String,
     pub allowed_local_audio_dir: Option<PathBuf>,
@@ -143,6 +145,8 @@ impl AppConfig {
 
         let providers = ProvidersConfig {
             youtube_api_key: get("YOUTUBE_API_KEY").map(SecretString::new),
+            spotify_client_id: get("SPOTIFY_CLIENT_ID").map(SecretString::new),
+            spotify_client_secret: get("SPOTIFY_CLIENT_SECRET").map(SecretString::new),
             jamendo_client_id: get("JAMENDO_CLIENT_ID").map(SecretString::new),
             audius_app_name: get("AUDIUS_APP_NAME").unwrap_or_else(|| "marin-bot".to_owned()),
             allowed_local_audio_dir: get("ALLOWED_LOCAL_AUDIO_DIR").map(PathBuf::from),
@@ -256,7 +260,7 @@ impl AppConfig {
     pub fn sanitized_summary(&self) -> String {
         format!(
             "discord_token_set={}, app_id={:?}, dev_guild_id={:?}, db_name={}, \
-             youtube_meta_enabled={}, jamendo_enabled={}, audius_app={}, \
+             youtube_meta_enabled={}, spotify_meta_enabled={}, jamendo_enabled={}, audius_app={}, \
              default_volume={}, max_queue_size={}, max_playlist_import={}, \
              idle_disconnect_secs={}, allow_24_7={}, cooldown_secs={}, \
              history={}, stats={}, retention_days={}, locale={}, \
@@ -266,6 +270,8 @@ impl AppConfig {
             self.discord.dev_guild_id,
             self.database.database_name,
             self.providers.youtube_api_key.is_some(),
+            self.providers.spotify_client_id.is_some()
+                && self.providers.spotify_client_secret.is_some(),
             self.providers.jamendo_client_id.is_some(),
             self.providers.audius_app_name,
             self.playback.default_volume,

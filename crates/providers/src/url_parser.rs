@@ -9,6 +9,9 @@ const MAX_ID_LEN: usize = 128;
 pub enum ParsedQuery {
     YouTubeVideo { video_id: String, url: Url },
     YouTubePlaylist { playlist_id: String, url: Url },
+    SpotifyTrack { track_id: String, url: Url },
+    SpotifyPlaylist { playlist_id: String, url: Url },
+    SpotifyAlbum { album_id: String, url: Url },
     AudiusUrl { url: Url },
     DirectAudioUrl { url: Url },
     LocalAudioPath { relative_path: String },
@@ -33,6 +36,9 @@ pub fn parse_user_query(raw: &str) -> Result<ParsedQuery, MarinError> {
     if looks_like_url(trimmed) {
         let url = validate_public_http_url(trimmed)?;
         if let Some(parsed) = parse_youtube_url(&url)? {
+            return Ok(parsed);
+        }
+        if let Some(parsed) = parse_spotify_url(&url)? {
             return Ok(parsed);
         }
         if is_audius_url(&url) {
@@ -79,6 +85,71 @@ fn parse_local_reference(raw_rel: &str) -> Result<ParsedQuery, MarinError> {
     Ok(ParsedQuery::LocalAudioPath {
         relative_path: rel.to_owned(),
     })
+}
+
+fn parse_spotify_url(url: &Url) -> Result<Option<ParsedQuery>, MarinError> {
+    let Some(host) = url.host_str() else {
+        return Ok(None);
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if !matches!(
+        lower.as_str(),
+        "spotify.com" | "open.spotify.com" | "play.spotify.com"
+    ) {
+        return Ok(None);
+    }
+
+    let mut segs: Vec<&str> = url
+        .path_segments()
+        .map(|it| it.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    if segs
+        .first()
+        .is_some_and(|s| s.to_ascii_lowercase().starts_with("intl-"))
+    {
+        segs.remove(0);
+    }
+
+    if segs.len() < 2 {
+        return Ok(None);
+    }
+    let kind = segs[0].to_ascii_lowercase();
+    let id = segs[1];
+    let is_valid_id =
+        !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric());
+
+    match kind.as_str() {
+        "track" => {
+            if !is_valid_id {
+                return Err(MarinError::InvalidInput("invalid Spotify track ID".into()));
+            }
+            Ok(Some(ParsedQuery::SpotifyTrack {
+                track_id: id.to_owned(),
+                url: url.clone(),
+            }))
+        }
+        "playlist" => {
+            if !is_valid_id {
+                return Err(MarinError::InvalidInput(
+                    "invalid Spotify playlist ID".into(),
+                ));
+            }
+            Ok(Some(ParsedQuery::SpotifyPlaylist {
+                playlist_id: id.to_owned(),
+                url: url.clone(),
+            }))
+        }
+        "album" => {
+            if !is_valid_id {
+                return Err(MarinError::InvalidInput("invalid Spotify album ID".into()));
+            }
+            Ok(Some(ParsedQuery::SpotifyAlbum {
+                album_id: id.to_owned(),
+                url: url.clone(),
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn is_audius_url(url: &Url) -> bool {
@@ -242,6 +313,34 @@ mod tests {
         ] {
             assert!(parse_user_query(bad).is_err(), "expected block for {bad}");
         }
+    }
+
+    #[test]
+    fn parses_spotify_urls_and_rejects_bad_ids() {
+        assert!(matches!(
+            parse_user_query("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
+                .expect("spotify track"),
+            ParsedQuery::SpotifyTrack { track_id, .. } if track_id == "4cOdK2wGLETKBW3PvgPWqT"
+        ));
+        assert!(matches!(
+            parse_user_query("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc123")
+                .expect("spotify playlist"),
+            ParsedQuery::SpotifyPlaylist { playlist_id, .. }
+                if playlist_id == "37i9dQZF1DXcBWIGoYBM5M"
+        ));
+        assert!(matches!(
+            parse_user_query("https://open.spotify.com/intl-en/playlist/4uLU6hMCjMI75M1A2tKUQC")
+                .expect("spotify intl playlist"),
+            ParsedQuery::SpotifyPlaylist { playlist_id, .. }
+                if playlist_id == "4uLU6hMCjMI75M1A2tKUQC"
+        ));
+        assert!(matches!(
+            parse_user_query("https://open.spotify.com/album/1DFixLWuPkv3KT3TnV35m3")
+                .expect("spotify album"),
+            ParsedQuery::SpotifyAlbum { album_id, .. } if album_id == "1DFixLWuPkv3KT3TnV35m3"
+        ));
+        assert!(parse_user_query("https://open.spotify.com/playlist/bad!id").is_err());
+        assert!(parse_user_query("https://open.spotify.com/track/bad_id!").is_err());
     }
 
     #[test]

@@ -123,11 +123,12 @@ pub enum TrackSourceKind {
     Audius,
     Jamendo,
     YouTubeMetadataOnly,
+    SpotifyMetadataOnly,
 }
 
 impl TrackSourceKind {
     pub const fn is_metadata_only(self) -> bool {
-        matches!(self, Self::YouTubeMetadataOnly)
+        matches!(self, Self::YouTubeMetadataOnly | Self::SpotifyMetadataOnly)
     }
 
     pub const fn label(self) -> &'static str {
@@ -138,6 +139,7 @@ impl TrackSourceKind {
             Self::Audius => "Audius",
             Self::Jamendo => "Jamendo",
             Self::YouTubeMetadataOnly => "YouTube (Metadata Only)",
+            Self::SpotifyMetadataOnly => "Spotify (Metadata Only)",
         }
     }
 }

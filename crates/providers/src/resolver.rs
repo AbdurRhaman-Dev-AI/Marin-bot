@@ -11,11 +11,14 @@ use crate::audius::{AudiusProvider, ResolvedAudiusUrl};
 use crate::direct::DirectAudioProvider;
 use crate::jamendo::JamendoProvider;
 use crate::local::LocalAudioProvider;
+use crate::spotify::SpotifyMetadataProvider;
 use crate::traits::{AudioSourceProvider, ImportProgress, MetadataProvider, PlaylistImportResult};
 use crate::url_parser::{parse_user_query, ParsedQuery};
 use crate::youtube::YouTubeMetadataProvider;
 
 const DEFAULT_YOUTUBE_OEMBED_URL: &str = "https://www.youtube.com/oembed";
+const DEFAULT_SPOTIFY_OEMBED_URL: &str = "https://open.spotify.com/oembed";
+const MAX_PLAYLIST_CROSS_MATCH: usize = 40;
 
 /// Outcome of resolving a `/play` query across configured providers.
 #[derive(Debug, Clone)]
@@ -29,7 +32,9 @@ pub enum ResolvedQuery {
 pub struct ProviderHub {
     http: Client,
     oembed_endpoint: Option<String>,
+    spotify_oembed_endpoint: Option<String>,
     youtube: Option<Arc<YouTubeMetadataProvider>>,
+    spotify: Option<Arc<SpotifyMetadataProvider>>,
     audius: Arc<AudiusProvider>,
     direct: DirectAudioProvider,
     local: Option<LocalAudioProvider>,
@@ -43,6 +48,17 @@ impl ProviderHub {
             .youtube_api_key
             .clone()
             .map(|key| Arc::new(YouTubeMetadataProvider::new(http.clone(), key)));
+        let spotify = match (
+            cfg.spotify_client_id.clone(),
+            cfg.spotify_client_secret.clone(),
+        ) {
+            (Some(id), Some(secret)) => Some(Arc::new(SpotifyMetadataProvider::new(
+                http.clone(),
+                id,
+                secret,
+            ))),
+            _ => None,
+        };
         let direct = DirectAudioProvider::new(http.clone(), true);
         let local = cfg
             .allowed_local_audio_dir
@@ -62,7 +78,9 @@ impl ProviderHub {
         Ok(Self {
             http,
             oembed_endpoint: Some(DEFAULT_YOUTUBE_OEMBED_URL.to_owned()),
+            spotify_oembed_endpoint: Some(DEFAULT_SPOTIFY_OEMBED_URL.to_owned()),
             youtube,
+            spotify,
             audius,
             direct,
             local,
@@ -73,6 +91,12 @@ impl ProviderHub {
     #[must_use]
     pub fn with_oembed_endpoint(mut self, endpoint: Option<String>) -> Self {
         self.oembed_endpoint = endpoint;
+        self
+    }
+
+    #[must_use]
+    pub fn with_spotify_oembed_endpoint(mut self, endpoint: Option<String>) -> Self {
+        self.spotify_oembed_endpoint = endpoint;
         self
     }
 
@@ -93,6 +117,30 @@ impl ProviderHub {
                     requested_by,
                     max_playlist_tracks,
                     progress,
+                )
+                .await
+            }
+            ParsedQuery::SpotifyTrack { track_id, url } => {
+                self.resolve_spotify_track(&track_id, url.as_str(), requested_by)
+                    .await
+            }
+            ParsedQuery::SpotifyPlaylist { playlist_id, url } => {
+                self.resolve_spotify_collection(
+                    true,
+                    &playlist_id,
+                    url.as_str(),
+                    requested_by,
+                    max_playlist_tracks,
+                )
+                .await
+            }
+            ParsedQuery::SpotifyAlbum { album_id, url } => {
+                self.resolve_spotify_collection(
+                    false,
+                    &album_id,
+                    url.as_str(),
+                    requested_by,
+                    max_playlist_tracks,
                 )
                 .await
             }
@@ -122,6 +170,76 @@ impl ProviderHub {
                 Ok(ResolvedQuery::SearchResults(results))
             }
         }
+    }
+
+    async fn resolve_spotify_track(
+        &self,
+        track_id: &str,
+        raw_url: &str,
+        requested_by: UserId,
+    ) -> Result<ResolvedQuery, MarinError> {
+        let metadata = if let Some(ref sp) = self.spotify {
+            sp.fetch_track(track_id, requested_by)
+                .await
+                .ok()
+                .map(|t| (t.title, t.artist, t.thumbnail_url))
+        } else {
+            self.fetch_spotify_oembed(raw_url).await
+        };
+
+        if let Some((title, artist, thumb)) = metadata {
+            if let Some(mut matched) = self
+                .find_authorized_match(&title, &artist, requested_by)
+                .await
+            {
+                if matched.thumbnail_url.is_none() {
+                    matched.thumbnail_url = thumb;
+                }
+                return Ok(ResolvedQuery::SingleTrack(matched));
+            }
+            return Err(MarinError::AudioUnsupported(format!(
+                "Found Spotify track **\"{title}\"**, but Spotify audio is DRM-protected and no authorized match was found on Audius/Jamendo.\n\n**What works right now:**\n• Paste a public **Spotify playlist** link (after adding `SPOTIFY_CLIENT_ID` & `SPOTIFY_CLIENT_SECRET` to `.env`)\n• Search by song/genre: `/play query: lofi`\n• Paste an Audius link (`https://audius.co/...`)"
+            )));
+        }
+
+        Err(MarinError::AudioUnsupported(
+            "Spotify audio is DRM-protected and cannot be streamed directly. Add `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` to `.env` for official Spotify metadata matching, or search with `/play query: <song name>`.".into(),
+        ))
+    }
+
+    async fn resolve_spotify_collection(
+        &self,
+        is_playlist: bool,
+        id: &str,
+        raw_url: &str,
+        requested_by: UserId,
+        max_playlist_tracks: usize,
+    ) -> Result<ResolvedQuery, MarinError> {
+        let Some(sp) = self.spotify.as_ref() else {
+            let label = if is_playlist { "playlist" } else { "album" };
+            let name_hint = self
+                .fetch_spotify_oembed(raw_url)
+                .await
+                .map(|(t, _, _)| format!(" **\"{t}\"**"))
+                .unwrap_or_default();
+            return Err(MarinError::AudioUnsupported(format!(
+                "Detected Spotify {label}{name_hint}! To import the full track list automatically, add free Spotify Web API credentials to `.env`:\n\n1. Open **https://developer.spotify.com/dashboard** → **Create app**\n2. Copy the **Client ID** and **Client Secret**\n3. Set `SPOTIFY_CLIENT_ID=...` and `SPOTIFY_CLIENT_SECRET=...` in `.env` and restart MARIN BOT.\n\n*(Note: Spotify audio is DRM-protected, so MARIN BOT imports your playlist order through Spotify's official API and streams matching tracks from authorized sources like Audius/Jamendo.)*"
+            )));
+        };
+
+        let mut result = if is_playlist {
+            sp.import_playlist(id, requested_by, max_playlist_tracks)
+                .await?
+        } else {
+            sp.import_album(id, requested_by, max_playlist_tracks)
+                .await?
+        };
+        let total = result.tracks.len();
+        let matched = self.cross_match_playlist(&mut result, requested_by).await;
+        result.audio_playable_notice = Some(format!(
+            "Matched `{matched}/{total}` track(s) through authorized audio providers (Spotify audio itself is DRM-protected; unmatched tracks remain metadata-only)."
+        ));
+        Ok(ResolvedQuery::Playlist(result))
     }
 
     async fn resolve_youtube_video(
@@ -180,25 +298,38 @@ impl ProviderHub {
         let mut result = yt
             .import_playlist(playlist_id, requested_by, max_playlist_tracks, progress)
             .await?;
-        let mut matched = 0usize;
-        for track in result.tracks.iter_mut().take(25) {
-            if track.playable && !track.source_kind.is_metadata_only() {
-                continue;
-            }
-            if let Some(best) = self
-                .find_authorized_match(&track.title, &track.artist, requested_by)
-                .await
-            {
-                *track = best;
-                matched += 1;
-            }
-        }
+        let matched = self.cross_match_playlist(&mut result, requested_by).await;
         if matched > 0 {
             result.audio_playable_notice = Some(format!(
                 "Matched `{matched}` track(s) through authorized audio providers. Remaining unmatched tracks are metadata-only because direct YouTube audio extraction is not permitted."
             ));
         }
         Ok(ResolvedQuery::Playlist(result))
+    }
+
+    async fn cross_match_playlist(
+        &self,
+        result: &mut PlaylistImportResult,
+        requested_by: UserId,
+    ) -> usize {
+        let mut matched = 0usize;
+        for track in result.tracks.iter_mut().take(MAX_PLAYLIST_CROSS_MATCH) {
+            if track.playable && !track.source_kind.is_metadata_only() {
+                continue;
+            }
+            let fallback_thumb = track.thumbnail_url.clone();
+            if let Some(mut best) = self
+                .find_authorized_match(&track.title, &track.artist, requested_by)
+                .await
+            {
+                if best.thumbnail_url.is_none() {
+                    best.thumbnail_url = fallback_thumb;
+                }
+                *track = best;
+                matched += 1;
+            }
+        }
+        matched
     }
 
     async fn fetch_youtube_oembed(&self, video_id: &str) -> Option<(String, String)> {
@@ -214,12 +345,39 @@ impl ProviderHub {
         if !resp.status().is_success() {
             return None;
         }
-        let body: YouTubeOEmbedResponse = resp.json().await.ok()?;
+        let body: OEmbedResponse = resp.json().await.ok()?;
         let title = body.title.trim().to_owned();
         if title.is_empty() {
             return None;
         }
         Some((title, body.author_name.unwrap_or_default()))
+    }
+
+    async fn fetch_spotify_oembed(
+        &self,
+        spotify_url: &str,
+    ) -> Option<(String, String, Option<String>)> {
+        let endpoint = self.spotify_oembed_endpoint.as_deref()?;
+        let resp = self
+            .http
+            .get(endpoint)
+            .query(&[("url", spotify_url)])
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: OEmbedResponse = resp.json().await.ok()?;
+        let title = body.title.trim().to_owned();
+        if title.is_empty() {
+            return None;
+        }
+        Some((
+            title,
+            body.author_name.unwrap_or_default(),
+            body.thumbnail_url,
+        ))
     }
 
     async fn find_authorized_match(
@@ -232,21 +390,25 @@ impl ProviderHub {
         if cleaned.is_empty() {
             return None;
         }
-        if let Ok(candidates) = self.search_tracks(&cleaned, 5, requested_by).await {
-            if let Some(track) = candidates
-                .into_iter()
-                .find(|t| is_confident_title_match(&cleaned, &t.title, &t.artist))
-            {
-                return Some(track);
-            }
-        }
+        let core = extract_core_query(title, artist);
         let artist_trimmed = artist.trim();
+        let mut queries = vec![cleaned.clone()];
         if !artist_trimmed.is_empty() {
-            let combined = format!("{cleaned} {artist_trimmed}");
-            if let Ok(candidates) = self.search_tracks(&combined, 5, requested_by).await {
-                return candidates
-                    .into_iter()
-                    .find(|t| is_confident_title_match(&cleaned, &t.title, &t.artist));
+            queries.push(format!("{artist_trimmed} {cleaned}"));
+        }
+        if !core.is_empty() && !queries.contains(&core) {
+            queries.push(core.clone());
+        }
+
+        let match_target = if core.is_empty() { &cleaned } else { &core };
+        for query in queries {
+            if let Ok(candidates) = self.search_tracks(&query, 5, requested_by).await {
+                if let Some(track) = candidates.into_iter().find(|t| {
+                    is_confident_title_match(&cleaned, &t.title, &t.artist)
+                        || is_confident_title_match(match_target, &t.title, &t.artist)
+                }) {
+                    return Some(track);
+                }
             }
         }
         None
@@ -295,9 +457,10 @@ impl ProviderHub {
 }
 
 #[derive(Debug, Deserialize)]
-struct YouTubeOEmbedResponse {
+struct OEmbedResponse {
     title: String,
     author_name: Option<String>,
+    thumbnail_url: Option<String>,
 }
 
 const TITLE_NOISE_PHRASES: [&str; 12] = [
@@ -364,6 +527,57 @@ fn clean_search_title(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Extracts a concise `Artist Song` search query by removing parenthesized tags and trailing fluff.
+fn extract_core_query(raw_title: &str, artist: &str) -> String {
+    let mut base = String::with_capacity(raw_title.len());
+    let mut depth = 0usize;
+    for ch in raw_title.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => base.push(ch),
+            _ => {}
+        }
+    }
+
+    let before_pipe = base.split('|').next().unwrap_or(&base);
+    let lower = before_pipe.to_ascii_lowercase();
+    let mut cut_at = before_pipe.len();
+    for marker in [
+        "complete version",
+        "full version",
+        "tiktok viral",
+        "viral version",
+        "official video",
+        "official audio",
+        " - by ",
+        " by ",
+        " ft.",
+        " feat.",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            cut_at = cut_at.min(pos);
+        }
+    }
+
+    let trimmed = before_pipe[..cut_at].trim().replace(" - ", " ");
+    let mut tokens: Vec<&str> = trimmed.split_whitespace().take(5).collect();
+    let primary_artist = artist.split(',').next().unwrap_or("").trim();
+    if !primary_artist.is_empty()
+        && !trimmed
+            .to_ascii_lowercase()
+            .contains(&primary_artist.to_ascii_lowercase())
+    {
+        let mut with_artist = vec![primary_artist];
+        with_artist.extend(tokens.iter().copied());
+        return with_artist.join(" ");
+    }
+    if tokens.len() > 4 {
+        tokens.truncate(4);
+    }
+    tokens.join(" ")
+}
+
 fn is_noise_tag(tag: &str) -> bool {
     let lower = tag.trim().to_ascii_lowercase();
     TITLE_NOISE_PHRASES.iter().any(|p| lower.contains(p))
@@ -412,18 +626,25 @@ fn is_confident_title_match(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn youtube_links_without_api_key_return_audio_unsupported_guidance() {
+    fn offline_hub() -> ProviderHub {
         let cfg = ProvidersConfig {
             youtube_api_key: None,
+            spotify_client_id: None,
+            spotify_client_secret: None,
             jamendo_client_id: None,
             audius_app_name: "marin-bot".into(),
             allowed_local_audio_dir: None,
             ffmpeg_path: "ffmpeg".into(),
         };
-        let hub = ProviderHub::from_config(&cfg)
+        ProviderHub::from_config(&cfg)
             .expect("hub")
-            .with_oembed_endpoint(None);
+            .with_oembed_endpoint(None)
+            .with_spotify_oembed_endpoint(None)
+    }
+
+    #[tokio::test]
+    async fn youtube_links_without_api_key_return_audio_unsupported_guidance() {
+        let hub = offline_hub();
 
         let video_err = hub
             .resolve_play_query(
@@ -454,11 +675,40 @@ mod tests {
         assert!(!pl_err.user_message().contains("unexpected internal error"));
     }
 
+    #[tokio::test]
+    async fn spotify_playlist_without_credentials_explains_setup() {
+        let hub = offline_hub();
+        let err = hub
+            .resolve_play_query(
+                "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+                UserId::from(1),
+                50,
+                None,
+            )
+            .await
+            .expect_err("spotify playlist requires credentials");
+        assert!(matches!(err, MarinError::AudioUnsupported(_)));
+        assert!(err.user_message().contains("SPOTIFY_CLIENT_ID"));
+        assert!(err.user_message().contains("SPOTIFY_CLIENT_SECRET"));
+    }
+
     #[test]
-    fn cleans_youtube_titles_and_checks_confident_matches() {
+    fn cleans_youtube_titles_extracts_core_and_checks_matches() {
         let cleaned =
             clean_search_title("Rick Astley - Never Gonna Give You Up (Official Video) [4K]");
         assert_eq!(cleaned, "Rick Astley - Never Gonna Give You Up");
+
+        assert_eq!(
+            extract_core_query(
+                "Justin Bieber - Baby (Indian Vibes Remix) Complete Version Tiktok Viral - by Jayren",
+                ""
+            ),
+            "Justin Bieber Baby"
+        );
+        assert_eq!(
+            extract_core_query("Starboy", "The Weeknd, Daft Punk"),
+            "The Weeknd Starboy"
+        );
 
         assert!(is_confident_title_match(
             &cleaned,

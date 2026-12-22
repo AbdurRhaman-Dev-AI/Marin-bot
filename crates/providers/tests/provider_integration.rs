@@ -409,3 +409,162 @@ async fn audius_resolve_playlist_preserves_order_and_skips_unstreamable() {
     assert_eq!(pl.tracks[1].title, "Second Song");
     assert!(pl.audio_playable_notice.is_none());
 }
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn spotify_provider_authenticates_paginates_playlist_and_imports_album() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use axum::extract::Query;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use marin_providers::SpotifyMetadataProvider;
+
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let token_calls_clone = Arc::clone(&token_calls);
+
+    let accounts_app = Router::new().route(
+        "/api/token",
+        post(move || {
+            let calls = Arc::clone(&token_calls_clone);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "access_token": "mock_spotify_token",
+                    "expires_in": 3600
+                }))
+            }
+        }),
+    );
+    let accounts_base = spawn_mock_server(accounts_app).await;
+
+    let api_base_holder = Arc::new(std::sync::Mutex::new(String::new()));
+    let api_base_for_route = Arc::clone(&api_base_holder);
+    let api_app = Router::new()
+        .route(
+            "/playlists/pl_ok",
+            get(move || {
+                let next_base = api_base_for_route.lock().expect("lock").clone();
+                async move {
+                    Json(json!({
+                        "name": "My Chill Mix",
+                        "tracks": {
+                            "items": [
+                                {
+                                    "is_local": false,
+                                    "track": {
+                                        "id": "sp1",
+                                        "name": "First Track",
+                                        "type": "track",
+                                        "duration_ms": 200_000,
+                                        "artists": [{ "name": "Artist A" }],
+                                        "album": { "images": [{ "url": "https://img.example/1.jpg" }] },
+                                        "external_urls": { "spotify": "https://open.spotify.com/track/sp1" }
+                                    }
+                                },
+                                {
+                                    "is_local": true,
+                                    "track": { "id": "loc1", "name": "Local MP3" }
+                                }
+                            ],
+                            "next": format!("{next_base}/playlists/pl_ok/tracks?offset=2")
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/playlists/pl_ok/tracks",
+            get(|Query(_): Query<HashMap<String, String>>| async {
+                Json(json!({
+                    "items": [
+                        {
+                            "is_local": false,
+                            "track": {
+                                "id": "sp2",
+                                "name": "Second Track",
+                                "type": "track",
+                                "duration_ms": 180_000,
+                                "artists": [{ "name": "Artist B" }]
+                            }
+                        }
+                    ],
+                    "next": null
+                }))
+            }),
+        )
+        .route(
+            "/playlists/pl_404",
+            get(|| async { (StatusCode::NOT_FOUND, Json(json!({ "error": { "status": 404 } }))) }),
+        )
+        .route(
+            "/albums/alb_ok",
+            get(|| async {
+                Json(json!({
+                    "name": "Night Album",
+                    "images": [{ "url": "https://img.example/album.jpg" }],
+                    "tracks": {
+                        "items": [
+                            {
+                                "id": "a1",
+                                "name": "Intro",
+                                "type": "track",
+                                "duration_ms": 95000,
+                                "artists": [{ "name": "Composer" }]
+                            }
+                        ],
+                        "next": null
+                    }
+                }))
+            }),
+        );
+    let api_base = spawn_mock_server(api_app).await;
+    *api_base_holder.lock().expect("lock") = api_base.clone();
+
+    let client = build_streaming_http_client().expect("http client");
+    let sp = SpotifyMetadataProvider::with_base_urls(
+        client,
+        SecretString::new("id"),
+        SecretString::new("secret"),
+        accounts_base,
+        api_base,
+    );
+
+    let pl = sp
+        .import_playlist("pl_ok", UserId::from(5), 50)
+        .await
+        .expect("playlist import");
+    assert_eq!(pl.title, "My Chill Mix");
+    assert_eq!(pl.provider, "spotify");
+    assert_eq!(pl.tracks.len(), 2);
+    assert_eq!(pl.tracks[0].title, "First Track");
+    assert_eq!(pl.tracks[0].artist, "Artist A");
+    assert_eq!(
+        pl.tracks[0].source_kind,
+        TrackSourceKind::SpotifyMetadataOnly
+    );
+    assert_eq!(pl.tracks[1].title, "Second Track");
+    assert_eq!(pl.unavailable_tracks.len(), 1);
+
+    let album = sp
+        .import_album("alb_ok", UserId::from(5), 50)
+        .await
+        .expect("album import");
+    assert_eq!(album.title, "Night Album");
+    assert_eq!(album.tracks.len(), 1);
+    assert_eq!(
+        album.tracks[0].thumbnail_url.as_deref(),
+        Some("https://img.example/album.jpg")
+    );
+
+    let err_404 = sp
+        .import_playlist("pl_404", UserId::from(5), 50)
+        .await
+        .expect_err("404 should explain algorithmic/private limit");
+    assert!(err_404.user_message().contains("404"));
+    assert!(err_404.user_message().contains("public Spotify playlist"));
+
+    // Token must be cached and fetched only once across all 3 calls.
+    assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+}

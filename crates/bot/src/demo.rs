@@ -157,6 +157,8 @@ pub async fn run_demo() -> anyhow::Result<()> {
     };
     let providers_cfg = ProvidersConfig {
         youtube_api_key: None,
+        spotify_client_id: None,
+        spotify_client_secret: None,
         jamendo_client_id: None,
         audius_app_name: "marin-bot".into(),
         allowed_local_audio_dir: Some(demo_dir.clone()),
