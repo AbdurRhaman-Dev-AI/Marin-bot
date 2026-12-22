@@ -4,9 +4,16 @@ use marin_common::{sanitize_display_text, MarinError, Track, TrackId, TrackSourc
 use reqwest::Client;
 use serde::Deserialize;
 
-use crate::traits::AudioSourceProvider;
+use crate::traits::{AudioSourceProvider, PlaylistImportResult};
 
 const DEFAULT_AUDIUS_API_BASE: &str = "https://discoveryprovider.audius.co/v1";
+
+/// Result of resolving a public Audius track or playlist URL.
+#[derive(Debug, Clone)]
+pub enum ResolvedAudiusUrl {
+    SingleTrack(Track),
+    Playlist(PlaylistImportResult),
+}
 
 /// Authorized open-catalog audio provider backed by the public Audius API.
 #[derive(Debug, Clone)]
@@ -71,6 +78,97 @@ impl AudiusProvider {
             requested_by,
             added_at: Utc::now(),
         }
+    }
+
+    /// Resolves a public Audius track or playlist URL via `/v1/resolve`.
+    pub async fn resolve_url(
+        &self,
+        raw_url: &str,
+        requested_by: UserId,
+        max_tracks: usize,
+    ) -> Result<ResolvedAudiusUrl, MarinError> {
+        let endpoint = format!("{}/resolve", self.api_base_url);
+        let resp = self
+            .http_client
+            .get(&endpoint)
+            .query(&[("url", raw_url), ("app_name", self.app_name.as_str())])
+            .send()
+            .await
+            .map_err(|err| MarinError::ProviderUnavailable {
+                provider: "audius".into(),
+                reason: err.to_string(),
+            })?;
+        if !resp.status().is_success() {
+            return Err(MarinError::NotFound(format!(
+                "Audius could not resolve that URL (HTTP {})",
+                resp.status().as_u16()
+            )));
+        }
+
+        let value: serde_json::Value =
+            resp.json()
+                .await
+                .map_err(|err| MarinError::ProviderUnavailable {
+                    provider: "audius".into(),
+                    reason: err.to_string(),
+                })?;
+
+        let data = match value.get("data") {
+            Some(serde_json::Value::Array(items)) => items.first().cloned(),
+            Some(obj) if obj.is_object() => Some(obj.clone()),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            MarinError::NotFound("Audius returned no matching track or playlist".into())
+        })?;
+
+        if data.get("tracks").is_some() || data.get("playlist_name").is_some() {
+            let playlist: AudiusPlaylist =
+                serde_json::from_value(data).map_err(|err| MarinError::ProviderUnavailable {
+                    provider: "audius".into(),
+                    reason: err.to_string(),
+                })?;
+            let title = sanitize_display_text(&playlist.playlist_name, 160);
+            let mut tracks = Vec::new();
+            let mut truncated_by_limit = false;
+            for item in playlist.tracks {
+                if item.is_streamable == Some(false) {
+                    continue;
+                }
+                if tracks.len() >= max_tracks {
+                    truncated_by_limit = true;
+                    break;
+                }
+                tracks.push(self.map_track(item, requested_by));
+            }
+            return Ok(ResolvedAudiusUrl::Playlist(PlaylistImportResult {
+                provider: "audius".to_owned(),
+                source_url: raw_url.to_owned(),
+                title: if title.is_empty() {
+                    "Audius Playlist".to_owned()
+                } else {
+                    title
+                },
+                tracks,
+                unavailable_tracks: Vec::new(),
+                truncated_by_limit,
+                audio_playable_notice: None,
+            }));
+        }
+
+        let track: AudiusTrack =
+            serde_json::from_value(data).map_err(|err| MarinError::ProviderUnavailable {
+                provider: "audius".into(),
+                reason: err.to_string(),
+            })?;
+        if track.is_streamable == Some(false) {
+            return Err(MarinError::AudioUnsupported(
+                "This Audius track is not available for streaming.".into(),
+            ));
+        }
+        Ok(ResolvedAudiusUrl::SingleTrack(
+            self.map_track(track, requested_by),
+        ))
     }
 }
 
@@ -165,6 +263,14 @@ struct AudiusStream {
 #[derive(Debug, Deserialize)]
 struct AudiusUser {
     name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AudiusPlaylist {
+    #[serde(default)]
+    playlist_name: String,
+    #[serde(default)]
+    tracks: Vec<AudiusTrack>,
 }
 
 #[derive(Debug, Deserialize)]

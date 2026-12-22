@@ -129,6 +129,17 @@ impl TrackSourceKind {
     pub const fn is_metadata_only(self) -> bool {
         matches!(self, Self::YouTubeMetadataOnly)
     }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DirectUrl => "Direct Audio URL",
+            Self::DiscordAttachment => "Discord Attachment",
+            Self::LocalFile => "Local Audio",
+            Self::Audius => "Audius",
+            Self::Jamendo => "Jamendo",
+            Self::YouTubeMetadataOnly => "YouTube (Metadata Only)",
+        }
+    }
 }
 
 /// Canonical track representation shared across queues, providers, playlists, and UI.

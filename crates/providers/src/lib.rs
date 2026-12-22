@@ -13,7 +13,7 @@ pub mod traits;
 pub mod url_parser;
 pub mod youtube;
 
-pub use audius::AudiusProvider;
+pub use audius::{AudiusProvider, ResolvedAudiusUrl};
 pub use direct::DirectAudioProvider;
 pub use jamendo::JamendoProvider;
 pub use local::LocalAudioProvider;

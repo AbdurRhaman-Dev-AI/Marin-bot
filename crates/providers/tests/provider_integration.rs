@@ -341,3 +341,71 @@ async fn direct_provider_allows_public_and_blocks_ssrf() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn audius_resolve_playlist_preserves_order_and_skips_unstreamable() {
+    use marin_providers::ResolvedAudiusUrl;
+
+    let app = Router::new().route(
+        "/resolve",
+        get(|| async {
+            Json(json!({
+                "data": [
+                    {
+                        "id": "pl_123",
+                        "playlist_name": "Late Night Mix",
+                        "tracks": [
+                            {
+                                "id": "t1",
+                                "title": "First Song",
+                                "duration": 120,
+                                "is_streamable": true,
+                                "stream": { "url": "https://cdn.audius.example/t1.mp3" },
+                                "user": { "name": "Artist One" }
+                            },
+                            {
+                                "id": "t2",
+                                "title": "Blocked Song",
+                                "duration": 150,
+                                "is_streamable": false,
+                                "user": { "name": "Artist Two" }
+                            },
+                            {
+                                "id": "t3",
+                                "title": "Second Song",
+                                "duration": 180,
+                                "is_streamable": true,
+                                "stream": { "url": "https://cdn.audius.example/t3.mp3" },
+                                "user": { "name": "Artist Three" }
+                            }
+                        ]
+                    }
+                ]
+            }))
+        }),
+    );
+    let base = spawn_mock_server(app).await;
+    let client = build_streaming_http_client().expect("http client");
+    let audius = AudiusProvider::with_base_url(client, "marin-bot", base);
+
+    let resolved = audius
+        .resolve_url(
+            "https://audius.co/dj/playlist/late-night-mix",
+            UserId::from(9),
+            10,
+        )
+        .await
+        .expect("resolve playlist");
+    let ResolvedAudiusUrl::Playlist(pl) = resolved else {
+        panic!("expected playlist result");
+    };
+    assert_eq!(pl.title, "Late Night Mix");
+    assert_eq!(pl.tracks.len(), 2);
+    assert_eq!(pl.tracks[0].title, "First Song");
+    assert_eq!(
+        pl.tracks[0].stream_url.as_deref(),
+        Some("https://cdn.audius.example/t1.mp3")
+    );
+    assert_eq!(pl.tracks[1].title, "Second Song");
+    assert!(pl.audio_playable_notice.is_none());
+}

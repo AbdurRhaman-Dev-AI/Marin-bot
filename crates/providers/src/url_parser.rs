@@ -9,6 +9,7 @@ const MAX_ID_LEN: usize = 128;
 pub enum ParsedQuery {
     YouTubeVideo { video_id: String, url: Url },
     YouTubePlaylist { playlist_id: String, url: Url },
+    AudiusUrl { url: Url },
     DirectAudioUrl { url: Url },
     LocalAudioPath { relative_path: String },
     SearchQuery(String),
@@ -33,6 +34,9 @@ pub fn parse_user_query(raw: &str) -> Result<ParsedQuery, MarinError> {
         let url = validate_public_http_url(trimmed)?;
         if let Some(parsed) = parse_youtube_url(&url)? {
             return Ok(parsed);
+        }
+        if is_audius_url(&url) {
+            return Ok(ParsedQuery::AudiusUrl { url });
         }
         return Ok(ParsedQuery::DirectAudioUrl { url });
     }
@@ -75,6 +79,14 @@ fn parse_local_reference(raw_rel: &str) -> Result<ParsedQuery, MarinError> {
     Ok(ParsedQuery::LocalAudioPath {
         relative_path: rel.to_owned(),
     })
+}
+
+fn is_audius_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(lower.as_str(), "audius.co" | "www.audius.co")
 }
 
 fn parse_youtube_url(url: &Url) -> Result<Option<ParsedQuery>, MarinError> {
@@ -230,6 +242,19 @@ mod tests {
         ] {
             assert!(parse_user_query(bad).is_err(), "expected block for {bad}");
         }
+    }
+
+    #[test]
+    fn parses_audius_urls() {
+        assert!(matches!(
+            parse_user_query("https://audius.co/gnouniverse/playlist/gnos-rotation")
+                .expect("audius playlist"),
+            ParsedQuery::AudiusUrl { .. }
+        ));
+        assert!(matches!(
+            parse_user_query("https://www.audius.co/artist/my-song").expect("audius track"),
+            ParsedQuery::AudiusUrl { .. }
+        ));
     }
 
     #[test]

@@ -7,8 +7,8 @@ use dashmap::DashMap;
 use marin_common::{ChannelId, GuildId, MarinError};
 use serenity::model::id::{ChannelId as SerenityChannelId, GuildId as SerenityGuildId};
 use songbird::tracks::TrackHandle;
-use songbird::Songbird;
-use tokio::sync::Mutex;
+use songbird::{Event, EventContext, EventHandler as SongbirdEventHandler, Songbird, TrackEvent};
+use tokio::sync::{mpsc, Mutex};
 
 use crate::filters::AudioFilterConfig;
 use crate::source::{
@@ -65,12 +65,33 @@ pub trait VoiceBackend: Send + Sync {
     fn current_channel(&self, guild_id: GuildId) -> Option<ChannelId>;
 }
 
+/// Emits a guild ID when the currently active track finishes naturally.
+struct TrackEndNotifier {
+    guild_id: GuildId,
+    generation: u64,
+    generations: Arc<DashMap<GuildId, u64>>,
+    tx: mpsc::Sender<GuildId>,
+}
+
+#[async_trait]
+impl SongbirdEventHandler for TrackEndNotifier {
+    async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+        let current = self.generations.get(&self.guild_id).map(|g| *g);
+        if current == Some(self.generation) {
+            let _ = self.tx.try_send(self.guild_id);
+        }
+        None
+    }
+}
+
 /// Production voice backend backed by Songbird (with native Discord DAVE/E2EE support).
 pub struct SongbirdVoiceBackend {
     manager: Arc<Songbird>,
     pipeline: AudioPipeline,
     channels: DashMap<GuildId, ChannelId>,
     tracks: DashMap<GuildId, TrackHandle>,
+    play_generations: Arc<DashMap<GuildId, u64>>,
+    track_end_tx: Option<mpsc::Sender<GuildId>>,
 }
 
 impl SongbirdVoiceBackend {
@@ -81,7 +102,21 @@ impl SongbirdVoiceBackend {
             pipeline: AudioPipeline::new(http_client, ffmpeg_path),
             channels: DashMap::new(),
             tracks: DashMap::new(),
+            play_generations: Arc::new(DashMap::new()),
+            track_end_tx: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_track_end_sender(mut self, tx: mpsc::Sender<GuildId>) -> Self {
+        self.track_end_tx = Some(tx);
+        self
+    }
+
+    fn bump_generation(&self, guild_id: GuildId) -> u64 {
+        let mut entry = self.play_generations.entry(guild_id).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
     }
 }
 
@@ -103,6 +138,7 @@ impl VoiceBackend for SongbirdVoiceBackend {
     }
 
     async fn leave(&self, guild_id: GuildId) -> Result<(), MarinError> {
+        self.play_generations.remove(&guild_id);
         let s_guild = SerenityGuildId::new(guild_id.get());
         if let Some((_, handle)) = self.tracks.remove(&guild_id) {
             let _ = handle.stop();
@@ -126,11 +162,23 @@ impl VoiceBackend for SongbirdVoiceBackend {
             MarinError::VoiceConnection("not connected to a voice channel".into())
         })?;
         let input = self.pipeline.build_input(&source, filter)?;
+        let generation = self.bump_generation(guild_id);
         let handle = {
             let mut handler = call.lock().await;
             handler.play_only_input(input)
         };
         let _ = handle.set_volume(clamp_volume_gain(volume));
+        if let Some(ref tx) = self.track_end_tx {
+            let _ = handle.add_event(
+                Event::Track(TrackEvent::End),
+                TrackEndNotifier {
+                    guild_id,
+                    generation,
+                    generations: Arc::clone(&self.play_generations),
+                    tx: tx.clone(),
+                },
+            );
+        }
         self.tracks.insert(guild_id, handle);
         Ok(())
     }
@@ -156,6 +204,7 @@ impl VoiceBackend for SongbirdVoiceBackend {
     }
 
     async fn stop(&self, guild_id: GuildId) -> Result<(), MarinError> {
+        let _ = self.bump_generation(guild_id);
         if let Some((_, handle)) = self.tracks.remove(&guild_id) {
             let _ = handle.stop();
         }

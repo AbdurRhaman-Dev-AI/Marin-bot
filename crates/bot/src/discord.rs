@@ -19,10 +19,13 @@ use marin_providers::ProviderHub;
 use serenity::all::{
     ChannelId as SerenityChannelId, Client, Command, CommandDataOption, CommandDataOptionValue,
     CommandInteraction, Context, CreateInteractionResponse, CreateInteractionResponseMessage,
-    EditInteractionResponse, EventHandler, GatewayIntents, Guild, GuildId as SerenityGuildId,
-    Interaction, Permissions, Ready, ResumedEvent, RoleId, UnavailableGuild, VoiceState,
+    EditInteractionResponse, EditMessage, EventHandler, GatewayIntents, Guild,
+    GuildId as SerenityGuildId, Interaction, MessageId as SerenityMessageId, Permissions, Ready,
+    ResumedEvent, RoleId, UnavailableGuild, VoiceState,
 };
 use songbird::SerenityInit;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 /// Serenity event handler bridging Discord Gateway events to the unified [`MarinApp`].
 pub struct MarinEventHandler<S: DataStore + 'static> {
@@ -426,6 +429,19 @@ impl<S: DataStore + 'static> MarinEventHandler<S> {
     }
 }
 
+fn reply_to_edit_message(reply: RichReply) -> EditMessage {
+    let mut edit = EditMessage::new().components(reply.components);
+    if let Some(content) = reply.content {
+        edit = edit.content(content);
+    } else {
+        edit = edit.content("");
+    }
+    if let Some(embed) = reply.embed {
+        edit = edit.embed(embed);
+    }
+    edit
+}
+
 fn reply_to_edit(reply: RichReply) -> EditInteractionResponse {
     let mut edit = EditInteractionResponse::new().components(reply.components);
     if let Some(content) = reply.content {
@@ -490,19 +506,53 @@ fn option_value_to_string(val: &CommandDataOptionValue) -> Option<String> {
     }
 }
 
+fn spawn_track_end_listener<S: DataStore + 'static>(
+    app: Arc<MarinApp<SongbirdVoiceBackend, S>>,
+    http: Arc<serenity::http::Http>,
+    mut rx: mpsc::Receiver<GuildId>,
+    shutdown: CancellationToken,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                maybe_guild = rx.recv() => {
+                    let Some(guild_id) = maybe_guild else {
+                        break;
+                    };
+                    if let Some(reply) = app.handle_track_finished(guild_id).await {
+                        if let Some((ch_id, msg_id)) = app.get_player_message(guild_id) {
+                            let edit = reply_to_edit_message(reply);
+                            if let Err(err) = SerenityChannelId::new(ch_id.get())
+                                .edit_message(&http, SerenityMessageId::new(msg_id.get()), edit)
+                                .await
+                            {
+                                tracing::debug!(%guild_id, error = %err, "could not update player panel after track end");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Connects to MongoDB if reachable, otherwise falls back cleanly to [`InMemoryStore`]
 /// with a warning log so the bot remains functional during temporary database outages.
 pub async fn build_discord_client(
     config: &AppConfig,
     metrics: Arc<BotMetrics>,
+    shutdown: CancellationToken,
 ) -> anyhow::Result<(Client, Arc<MusicManager<SongbirdVoiceBackend>>)> {
+    let (track_end_tx, track_end_rx) = mpsc::channel::<GuildId>(64);
     let songbird_manager = songbird::Songbird::serenity();
     let voice_backend = Arc::new(
         SongbirdVoiceBackend::new(
             Arc::clone(&songbird_manager),
             config.providers.ffmpeg_path.clone(),
         )
-        .context("failed to initialize Songbird voice backend")?,
+        .context("failed to initialize Songbird voice backend")?
+        .with_track_end_sender(track_end_tx),
     );
     let music_manager = Arc::new(MusicManager::new(
         voice_backend,
@@ -537,12 +587,13 @@ pub async fn build_discord_client(
                 cooldown,
                 config.playback.clone(),
             ));
-            let handler = MarinEventHandler::new(app, config.discord.dev_guild_id);
+            let handler = MarinEventHandler::new(Arc::clone(&app), config.discord.dev_guild_id);
             let client = Client::builder(config.discord.token.expose_secret(), intents)
                 .event_handler(handler)
                 .register_songbird_with(songbird_manager)
                 .await
                 .context("failed to construct Discord client")?;
+            spawn_track_end_listener(app, Arc::clone(&client.http), track_end_rx, shutdown);
             Ok((client, music_manager))
         }
         Err(err) => {
@@ -562,12 +613,13 @@ pub async fn build_discord_client(
                 cooldown,
                 config.playback.clone(),
             ));
-            let handler = MarinEventHandler::new(app, config.discord.dev_guild_id);
+            let handler = MarinEventHandler::new(Arc::clone(&app), config.discord.dev_guild_id);
             let client = Client::builder(config.discord.token.expose_secret(), intents)
                 .event_handler(handler)
                 .register_songbird_with(songbird_manager)
                 .await
                 .context("failed to construct Discord client")?;
+            spawn_track_end_listener(app, Arc::clone(&client.http), track_end_rx, shutdown);
             Ok((client, music_manager))
         }
     }

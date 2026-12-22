@@ -352,9 +352,48 @@ impl<V: VoiceBackend> MusicManager<V> {
         let handle = self.session_handle(guild_id);
         let mut session = handle.lock().await;
         session.volume = clamped;
+        if clamped > 0 {
+            session.pre_mute_volume = None;
+        }
         session.touch(Instant::now());
         self.voice.set_volume(guild_id, clamped).await?;
         Ok(clamped)
+    }
+
+    pub async fn adjust_volume(&self, guild_id: GuildId, delta: i16) -> Result<u8, MarinError> {
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        let next = (i16::from(session.volume) + delta).clamp(0, 200);
+        let next_u8 = u8::try_from(next).unwrap_or(0);
+        session.volume = next_u8;
+        if next_u8 > 0 {
+            session.pre_mute_volume = None;
+        }
+        session.touch(Instant::now());
+        self.voice.set_volume(guild_id, next_u8).await?;
+        Ok(next_u8)
+    }
+
+    pub async fn toggle_mute(&self, guild_id: GuildId) -> Result<(bool, u8), MarinError> {
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        if session.volume > 0 {
+            session.pre_mute_volume = Some(session.volume);
+            session.volume = 0;
+            session.touch(Instant::now());
+            self.voice.set_volume(guild_id, 0).await?;
+            Ok((true, 0))
+        } else {
+            let restored = session
+                .pre_mute_volume
+                .take()
+                .unwrap_or(self.playback_config.default_volume)
+                .clamp(10, 200);
+            session.volume = restored;
+            session.touch(Instant::now());
+            self.voice.set_volume(guild_id, restored).await?;
+            Ok((false, restored))
+        }
     }
 
     pub async fn seek(&self, guild_id: GuildId, position_ms: u64) -> Result<(), MarinError> {
@@ -371,6 +410,28 @@ impl<V: VoiceBackend> MusicManager<V> {
         }
         session.touch(now);
         Ok(())
+    }
+
+    pub async fn seek_relative(&self, guild_id: GuildId, delta_ms: i64) -> Result<u64, MarinError> {
+        let handle = self.session_handle(guild_id);
+        let mut session = handle.lock().await;
+        let Some(ref track) = session.current_track else {
+            return Err(MarinError::NotFound("no active track to seek".into()));
+        };
+        let now = Instant::now();
+        let current = i128::from(session.current_position_ms(now));
+        let raw_target = (current + i128::from(delta_ms)).max(0);
+        let mut target = u64::try_from(raw_target).unwrap_or(u64::MAX);
+        if let Some(dur) = track.duration_ms {
+            target = target.min(dur.saturating_sub(1_000));
+        }
+        self.voice.seek(guild_id, target).await?;
+        session.position_ms = target;
+        if session.state == PlaybackState::Playing {
+            session.started_at = Some(now);
+        }
+        session.touch(now);
+        Ok(target)
     }
 
     pub async fn set_filter(
@@ -988,5 +1049,55 @@ mod tests {
         assert_eq!(cleaned, 10);
         assert_eq!(manager.active_session_count(), 0);
         assert_eq!(metrics.snapshot().active_voice_sessions, 0);
+    }
+
+    #[tokio::test]
+    async fn adjust_volume_mute_toggle_and_relative_seek() {
+        let voice = Arc::new(MockVoiceBackend::new());
+        let metrics = Arc::new(BotMetrics::new("0.1.0-test"));
+        let manager = MusicManager::new(
+            voice,
+            metrics,
+            test_playback_config(false, 60, 10),
+            fast_policy(2),
+        );
+        let g = GuildId::from(42);
+        manager.join(g, ChannelId::from(420)).await.expect("join");
+        let track = make_track(
+            "Seek Song",
+            "https://example.com/seek.mp3",
+            TrackSourceKind::DirectUrl,
+            true,
+        );
+        manager.play_now(g, track).await.expect("play");
+
+        assert_eq!(manager.adjust_volume(g, 15).await.expect("up"), 90);
+        assert_eq!(manager.adjust_volume(g, -20).await.expect("down"), 70);
+        assert_eq!(manager.adjust_volume(g, 500).await.expect("clamp hi"), 200);
+        assert_eq!(manager.adjust_volume(g, -500).await.expect("clamp lo"), 0);
+
+        // Unmute from 0 falls back to default (75)
+        let (muted, vol) = manager.toggle_mute(g).await.expect("unmute");
+        assert!(!muted);
+        assert_eq!(vol, 75);
+
+        // Mute saves previous volume and restores it
+        manager.set_volume(g, 125).await.expect("set 125");
+        let (muted, vol) = manager.toggle_mute(g).await.expect("mute");
+        assert!(muted);
+        assert_eq!(vol, 0);
+        assert!(manager.snapshot(g).await.expect("snap").is_muted);
+        let (muted, vol) = manager.toggle_mute(g).await.expect("restore");
+        assert!(!muted);
+        assert_eq!(vol, 125);
+        assert!(!manager.snapshot(g).await.expect("snap").is_muted);
+
+        // Relative seek clamps cleanly at 0 and duration - 1s
+        let fwd = manager.seek_relative(g, 10_000).await.expect("fwd");
+        assert!(fwd >= 10_000);
+        let back = manager.seek_relative(g, -60_000).await.expect("back");
+        assert_eq!(back, 0);
+        let capped = manager.seek_relative(g, 999_000).await.expect("cap");
+        assert_eq!(capped, 179_000);
     }
 }

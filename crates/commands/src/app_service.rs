@@ -28,7 +28,7 @@ use crate::i18n::{translate, MessageKey};
 use crate::permissions::{check_member_permission, MemberAccess, PermissionAction};
 use crate::player_ui::{
     build_now_playing_embed, build_player_components, build_playlist_import_embed,
-    build_queue_components, build_queue_embed, PlayerButtonAction,
+    build_queue_components, build_queue_embed, build_track_info_embed, PlayerButtonAction,
 };
 use crate::responses::{
     build_embed, build_error_embed, MARIN_COLOR, MARIN_SUCCESS_COLOR, MARIN_WARN_COLOR,
@@ -248,6 +248,21 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
         }
     }
 
+    /// Advances playback when a track ends naturally and returns the updated control panel.
+    pub async fn handle_track_finished(&self, guild_id: GuildId) -> Option<RichReply> {
+        let snap = self.music.snapshot(guild_id).await?;
+        if snap.state != marin_common::PlaybackState::Playing {
+            return None;
+        }
+        let requester_id = snap
+            .current_track
+            .as_ref()
+            .map_or_else(|| UserId::from(0), |t| t.requested_by);
+        let _ = self.advance_with_autoplay(guild_id, requester_id).await;
+        self.votes.reset_guild(guild_id);
+        self.cmd_nowplaying(guild_id).await.ok()
+    }
+
     async fn dispatch_button(
         &self,
         guild_id: GuildId,
@@ -269,6 +284,28 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
                     ephemeral: true,
                     is_player_message: false,
                 })
+            }
+            PlayerButtonAction::TrackInfo => {
+                let snap = self
+                    .music
+                    .snapshot(guild_id)
+                    .await
+                    .ok_or_else(|| MarinError::NotFound("no active session".into()))?;
+                Ok(RichReply::embed(build_track_info_embed(&snap), true))
+            }
+            PlayerButtonAction::Pause
+            | PlayerButtonAction::Resume
+            | PlayerButtonAction::SeekBack
+            | PlayerButtonAction::SeekForward
+            | PlayerButtonAction::VolumeDown
+            | PlayerButtonAction::VolumeReset
+            | PlayerButtonAction::VolumeUp
+            | PlayerButtonAction::ToggleMute
+            | PlayerButtonAction::Autoplay
+            | PlayerButtonAction::Shuffle
+            | PlayerButtonAction::Repeat => {
+                self.dispatch_voice_control_button(guild_id, action, access)
+                    .await
             }
             PlayerButtonAction::Previous => {
                 check_member_permission(PermissionAction::DjOrRequester, access)?;
@@ -296,14 +333,72 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
                 self.votes.reset_guild(guild_id);
                 self.cmd_nowplaying(guild_id).await
             }
+            PlayerButtonAction::Disconnect => {
+                check_member_permission(PermissionAction::DjOrRequester, access)?;
+                self.music.leave(guild_id).await?;
+                self.votes.reset_guild(guild_id);
+                self.clear_player_message(guild_id);
+                Ok(RichReply {
+                    content: None,
+                    embed: Some(build_embed(
+                        "Disconnected",
+                        "Left the voice channel and cleared the queue. Use `/play` or `/mplay` to start again.",
+                        MARIN_COLOR,
+                    )),
+                    components: Vec::new(),
+                    ephemeral: false,
+                    is_player_message: true,
+                })
+            }
             PlayerButtonAction::Stop => {
                 check_member_permission(PermissionAction::DjOnly, access)?;
                 self.music.stop(guild_id).await?;
                 self.votes.reset_guild(guild_id);
                 self.cmd_nowplaying(guild_id).await
             }
+        }
+    }
+
+    async fn dispatch_voice_control_button(
+        &self,
+        guild_id: GuildId,
+        action: PlayerButtonAction,
+        access: &MemberAccess,
+    ) -> Result<RichReply, MarinError> {
+        check_member_permission(PermissionAction::EveryoneInVoice, access)?;
+        match action {
+            PlayerButtonAction::Pause => self.music.pause(guild_id).await?,
+            PlayerButtonAction::Resume => self.music.resume(guild_id).await?,
+            PlayerButtonAction::SeekBack => {
+                let _ = self.music.seek_relative(guild_id, -10_000).await?;
+            }
+            PlayerButtonAction::SeekForward => {
+                let _ = self.music.seek_relative(guild_id, 10_000).await?;
+            }
+            PlayerButtonAction::VolumeDown => {
+                let _ = self.music.adjust_volume(guild_id, -10).await?;
+            }
+            PlayerButtonAction::VolumeReset => {
+                let _ = self
+                    .music
+                    .set_volume(guild_id, self.playback_config.default_volume)
+                    .await?;
+            }
+            PlayerButtonAction::VolumeUp => {
+                let _ = self.music.adjust_volume(guild_id, 10).await?;
+            }
+            PlayerButtonAction::ToggleMute => {
+                let _ = self.music.toggle_mute(guild_id).await?;
+            }
+            PlayerButtonAction::Autoplay => {
+                let current = self
+                    .music
+                    .snapshot(guild_id)
+                    .await
+                    .is_some_and(|s| s.autoplay);
+                self.music.set_autoplay(guild_id, !current).await;
+            }
             PlayerButtonAction::Shuffle => {
-                check_member_permission(PermissionAction::DjOnly, access)?;
                 let current = self
                     .music
                     .snapshot(guild_id)
@@ -313,10 +408,8 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
                 if !current {
                     let _ = self.music.queue_shuffle(guild_id).await;
                 }
-                self.cmd_nowplaying(guild_id).await
             }
             PlayerButtonAction::Repeat => {
-                check_member_permission(PermissionAction::DjOnly, access)?;
                 let next = self
                     .music
                     .snapshot(guild_id)
@@ -324,9 +417,10 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
                     .map_or(RepeatMode::Off, |s| s.repeat_mode)
                     .cycle();
                 self.music.set_repeat_mode(guild_id, next).await;
-                self.cmd_nowplaying(guild_id).await
             }
+            _ => unreachable!("only voice control buttons routed here"),
         }
+        self.cmd_nowplaying(guild_id).await
     }
 
     fn cmd_ping(&self, locale: Locale) -> RichReply {
@@ -344,7 +438,7 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
     fn cmd_help() -> RichReply {
         let desc = "\
 **Playback**\n\
-`/mplay <query>` • `/msearch <query>` • `/mnext <query>`\n\
+`/play <link or song>` • `/mplay <query>` • `/msearch <query>` • `/mnext <query>`\n\
 `/mjoin` • `/mleave` • `/mpause` • `/mresume` • `/mskip` • `/mstop`\n\
 `/mnow` • `/mrestart` • `/mseek <secs>` • `/mvol <0-200>`\n\n\
 **Queue & Modes**\n\
@@ -437,27 +531,7 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
                     )),
                 }
             }
-            ResolvedQuery::Playlist(pl) => {
-                if pl
-                    .tracks
-                    .iter()
-                    .any(|t| t.playable && !t.source_kind.is_metadata_only())
-                {
-                    self.music.join(guild_id, vc).await?;
-                }
-                self.metrics.record_playlist_imported();
-                let batch = self
-                    .music
-                    .enqueue_tracks(guild_id, pl.tracks.clone())
-                    .await?;
-                if let Some(ref started) = batch.started_track {
-                    self.record_history_if_enabled(guild_id, started).await;
-                }
-                Ok(RichReply::embed(
-                    build_playlist_import_embed(&pl, &batch),
-                    false,
-                ))
-            }
+            ResolvedQuery::Playlist(pl) => self.handle_playlist_play_result(guild_id, vc, pl).await,
             ResolvedQuery::SearchResults(tracks) => {
                 let Some(first) = tracks.into_iter().next() else {
                     return Err(MarinError::NotFound(
@@ -486,6 +560,57 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
                 }
             }
         }
+    }
+
+    async fn handle_playlist_play_result(
+        &self,
+        guild_id: GuildId,
+        vc: ChannelId,
+        pl: marin_providers::PlaylistImportResult,
+    ) -> Result<RichReply, MarinError> {
+        if pl
+            .tracks
+            .iter()
+            .any(|t| t.playable && !t.source_kind.is_metadata_only())
+        {
+            self.music.join(guild_id, vc).await?;
+        }
+        self.metrics.record_playlist_imported();
+        let batch = self
+            .music
+            .enqueue_tracks(guild_id, pl.tracks.clone())
+            .await?;
+        if let Some(ref started) = batch.started_track {
+            self.record_history_if_enabled(guild_id, started).await;
+            let mut reply = self.cmd_nowplaying(guild_id).await?;
+            let extra_notice = if batch.unplayable_count > 0 {
+                format!(
+                    " (`{}` unavailable/metadata-only track(s) skipped)",
+                    batch.unplayable_count
+                )
+            } else {
+                String::new()
+            };
+            reply.content = Some(format!(
+                "Loaded playlist **{}** — playing now + `{}` track(s) queued next!{extra_notice}",
+                pl.title, batch.queued_count
+            ));
+            return Ok(reply);
+        }
+        if batch.queued_count > 0 {
+            return Ok(RichReply::success(
+                "Playlist Queued",
+                format!(
+                    "Added `{}` track(s) from **{}** to the queue.",
+                    batch.queued_count, pl.title
+                ),
+                false,
+            ));
+        }
+        Ok(RichReply::embed(
+            build_playlist_import_embed(&pl, &batch),
+            false,
+        ))
     }
 
     async fn cmd_search(&self, input: &SlashInput) -> Result<RichReply, MarinError> {

@@ -57,7 +57,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let (mut client, music_manager) =
-        discord::build_discord_client(&config, Arc::clone(&metrics)).await?;
+        discord::build_discord_client(&config, Arc::clone(&metrics), shutdown.clone()).await?;
 
     // Periodic idle-session cleanup task (cancelled gracefully on shutdown).
     let cleanup_music = Arc::clone(&music_manager);

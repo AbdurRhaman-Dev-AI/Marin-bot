@@ -5,7 +5,7 @@ use marin_common::{MarinError, Track, UserId};
 use marin_config::ProvidersConfig;
 use tokio::sync::mpsc;
 
-use crate::audius::AudiusProvider;
+use crate::audius::{AudiusProvider, ResolvedAudiusUrl};
 use crate::direct::DirectAudioProvider;
 use crate::jamendo::JamendoProvider;
 use crate::local::LocalAudioProvider;
@@ -24,6 +24,7 @@ pub enum ResolvedQuery {
 /// Unified façade coordinating metadata-only and authorized audio providers.
 pub struct ProviderHub {
     youtube: Option<Arc<YouTubeMetadataProvider>>,
+    audius: Arc<AudiusProvider>,
     direct: DirectAudioProvider,
     local: Option<LocalAudioProvider>,
     audio_providers: Vec<Arc<dyn AudioSourceProvider>>,
@@ -42,17 +43,19 @@ impl ProviderHub {
             .clone()
             .map(LocalAudioProvider::new);
 
+        let audius = Arc::new(AudiusProvider::new(
+            http.clone(),
+            cfg.audius_app_name.clone(),
+        ));
         let mut audio_providers: Vec<Arc<dyn AudioSourceProvider>> = Vec::new();
         if let Some(client_id) = cfg.jamendo_client_id.clone() {
-            audio_providers.push(Arc::new(JamendoProvider::new(http.clone(), client_id)));
+            audio_providers.push(Arc::new(JamendoProvider::new(http, client_id)));
         }
-        audio_providers.push(Arc::new(AudiusProvider::new(
-            http,
-            cfg.audius_app_name.clone(),
-        )));
+        audio_providers.push(Arc::clone(&audius) as Arc<dyn AudioSourceProvider>);
 
         Ok(Self {
             youtube,
+            audius,
             direct,
             local,
             audio_providers,
@@ -77,15 +80,54 @@ impl ProviderHub {
                 Ok(ResolvedQuery::SingleTrack(track))
             }
             ParsedQuery::YouTubePlaylist { playlist_id, .. } => {
-                let yt = self.youtube.as_ref().ok_or_else(|| {
-                    MarinError::AudioUnsupported(
-                        "YouTube audio extraction is not permitted, and YOUTUBE_API_KEY is not configured for YouTube playlist metadata import. Try searching by song name (`/mplay query: <song name>`) or paste a direct audio file URL (.mp3, .ogg, .wav, .flac).".into(),
-                    )
-                })?;
-                let result = yt
+                let Some(yt) = self.youtube.as_ref() else {
+                    if playlist_id.starts_with("RD") {
+                        return Err(MarinError::AudioUnsupported(
+                            "YouTube does not permit direct audio streaming, and personalized `RD...` Mix playlists are not exposed by the official YouTube Data API.\n\n**How to play full playlists automatically right now:**\n• Paste an **Audius playlist link** (`https://audius.co/.../playlist/...`)\n• Build a saved playlist with `/mplaylist create` + `/mplaylist add` + `/mplaylist play`\n• Or queue songs with `/play <song name>`\n\n*(For public `PL...` YouTube playlist metadata import + authorized auto-matching, add a free `YOUTUBE_API_KEY` to `.env`.)*".into(),
+                        ));
+                    }
+                    return Err(MarinError::AudioUnsupported(
+                        "YouTube audio extraction is not permitted, and `YOUTUBE_API_KEY` is not configured for public YouTube playlist metadata import.\n\n**Working playlist options:**\n• Paste an **Audius playlist link** (`https://audius.co/.../playlist/...`)\n• Use `/mplaylist create` + `/mplaylist add` + `/mplaylist play`\n• Or search by song name with `/play <song name>`".into(),
+                    ));
+                };
+                if playlist_id.starts_with("RD") {
+                    return Err(MarinError::AudioUnsupported(
+                        "YouTube's auto-generated `RD...` Mix playlists are personalized and not exposed by the official YouTube Data API. Share a public `PL...` YouTube playlist URL, an Audius playlist link (`https://audius.co/.../playlist/...`), or use `/mplaylist`.".into(),
+                    ));
+                }
+                let mut result = yt
                     .import_playlist(&playlist_id, requested_by, max_playlist_tracks, progress)
                     .await?;
+                // Bounded cross-match of metadata-only tracks against authorized audio providers.
+                let mut matched = 0usize;
+                for track in result.tracks.iter_mut().take(25) {
+                    if track.playable && !track.source_kind.is_metadata_only() {
+                        continue;
+                    }
+                    let q = format!("{} {}", track.title, track.artist);
+                    if let Ok(found) = self.search_tracks(&q, 1, requested_by).await {
+                        if let Some(best) = found.into_iter().next() {
+                            *track = best;
+                            matched += 1;
+                        }
+                    }
+                }
+                if matched > 0 {
+                    result.audio_playable_notice = Some(format!(
+                        "Matched `{matched}` track(s) through authorized audio providers. Remaining unmatched tracks are metadata-only because direct YouTube audio extraction is not permitted."
+                    ));
+                }
                 Ok(ResolvedQuery::Playlist(result))
+            }
+            ParsedQuery::AudiusUrl { url } => {
+                match self
+                    .audius
+                    .resolve_url(url.as_str(), requested_by, max_playlist_tracks)
+                    .await?
+                {
+                    ResolvedAudiusUrl::SingleTrack(track) => Ok(ResolvedQuery::SingleTrack(track)),
+                    ResolvedAudiusUrl::Playlist(result) => Ok(ResolvedQuery::Playlist(result)),
+                }
             }
             ParsedQuery::DirectAudioUrl { url } => {
                 let track = self.direct.resolve_url(&url, requested_by).await?;

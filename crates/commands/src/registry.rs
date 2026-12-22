@@ -12,6 +12,16 @@ pub fn all_slash_commands() -> Vec<CreateCommand> {
 
 fn build_playback_commands() -> Vec<CreateCommand> {
     vec![
+        CreateCommand::new("play")
+            .description("Play a song, playlist link, or direct audio URL")
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::String,
+                    "query",
+                    "Song name, direct audio URL, or playlist URL",
+                )
+                .required(true),
+            ),
         CreateCommand::new("mplay")
             .description("Play a song, direct audio link, or import playlist metadata")
             .add_option(
@@ -341,13 +351,14 @@ mod tests {
             assert!(!desc.is_empty(), "empty description for /{name}");
             assert!(desc.len() <= 100, "description too long for /{name}");
             assert!(
-                name.starts_with('m'),
-                "expected clash-free m-prefixed command name, got /{name}"
+                name == "play" || name.starts_with('m'),
+                "expected /play or clash-free m-prefixed command name, got /{name}"
             );
             assert!(names.insert(name.to_owned()), "duplicate command /{name}");
         }
 
         for expected in [
+            "play",
             "mplay",
             "msearch",
             "mpause",
