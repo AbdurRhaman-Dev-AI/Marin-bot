@@ -75,6 +75,11 @@ impl GuildSession {
             && now.saturating_duration_since(self.last_activity) >= idle_timeout
     }
 
+    /// Returns `true` when there is an active track to recover after a paused stream drop.
+    pub const fn seek_recover_possible(&self) -> bool {
+        self.current_track.is_some()
+    }
+
     pub fn snapshot(&self, now: Instant) -> SessionSnapshot {
         SessionSnapshot {
             guild_id: self.guild_id,

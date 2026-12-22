@@ -14,8 +14,6 @@ use serenity::all::{
 use crate::responses::{MARIN_COLOR, MARIN_SUCCESS_COLOR, MARIN_WARN_COLOR};
 
 const PANEL_ACCENT_COLOR: u32 = 0x007B_5CFF;
-const PANEL_DIVIDER: &str = "━━━━━━━━  M A R I N   B O T  ━━━━━━━━";
-const WAVEFORM_BARS: &str = "▁▃▆█▅▂▇█▄▂▆▅▃▁";
 
 /// Real, actionable interactive buttons rendered on the Now Playing control panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +111,7 @@ fn render_progress_bar(position_ms: u64, duration_ms: Option<u64>) -> String {
     bar
 }
 
-/// Builds the branded MARIN BOT Now Playing control-panel embed.
+/// Builds the clean, minimalistic MARIN BOT Now Playing embed.
 pub fn build_now_playing_embed(snap: &SessionSnapshot) -> CreateEmbed {
     let vol_display = if snap.is_muted {
         "Muted".to_owned()
@@ -124,19 +122,15 @@ pub fn build_now_playing_embed(snap: &SessionSnapshot) -> CreateEmbed {
         .author(CreateEmbedAuthor::new("MARIN BOT"))
         .color(PANEL_ACCENT_COLOR)
         .footer(CreateEmbedFooter::new(format!(
-            "Vol: {vol_display} • Repeat: {} • Shuffle: {} • Autoplay: {} • Filter: {}",
+            "Vol {vol_display} • Loop: {} • Up next: {}",
             snap.repeat_mode.label(),
-            if snap.shuffle { "On" } else { "Off" },
-            if snap.autoplay { "On" } else { "Off" },
-            snap.filter.preset,
+            snap.queue_len,
         )));
 
     let Some(ref track) = snap.current_track else {
         return embed
             .title("Nothing Playing")
-            .description(format!(
-                "Use `/play` or `/mplay` to start a song, direct audio link, or Audius playlist.\n\n{PANEL_DIVIDER}"
-            ))
+            .description("Use `/play` to start a song or playlist.")
             .color(MARIN_WARN_COLOR);
     };
 
@@ -157,10 +151,8 @@ pub fn build_now_playing_embed(snap: &SessionSnapshot) -> CreateEmbed {
     embed = embed
         .title(format!("{status_label} — {}", track.title))
         .description(format!(
-            "**{}** • `{dur_text}`\n`{pos_text}` {progress} `{dur_text}`\n`{WAVEFORM_BARS}`\n\nRequested by <@{}> • Up next: `{}` track(s)\n{PANEL_DIVIDER}",
+            "**{}** • `{pos_text} / {dur_text}`\n{progress}",
             track.artist,
-            track.requested_by.get(),
-            snap.queue_len,
         ))
         .url(&track.source_url);
 
@@ -211,136 +203,64 @@ pub fn build_track_info_embed(snap: &SessionSnapshot) -> CreateEmbed {
     embed
 }
 
-/// Builds the sleek 4×4 interactive control panel bound to real actions.
+/// Builds the clean, minimalistic 2×4 interactive control panel bound to real actions.
 pub fn build_player_components(snap: &SessionSnapshot) -> Vec<CreateActionRow> {
     let has_track = snap.current_track.is_some();
-    vec![
-        build_transport_row(snap, has_track),
-        build_navigation_row(snap, has_track),
-        build_volume_row(snap, has_track),
-        build_utility_row(snap, has_track),
-    ]
-}
-
-fn build_transport_row(snap: &SessionSnapshot, has_track: bool) -> CreateActionRow {
     let is_paused = snap.state == PlaybackState::Paused;
-    let is_playing = snap.state == PlaybackState::Playing;
-    let shuffle_label = if snap.shuffle {
-        "🔀 Shuffle: On"
-    } else {
-        "🔀 Shuffle"
-    };
-    let shuffle_style = if snap.shuffle {
-        ButtonStyle::Success
-    } else {
-        ButtonStyle::Secondary
-    };
-    CreateActionRow::Buttons(vec![
-        CreateButton::new(PlayerButtonAction::Pause.custom_id())
-            .label("⏸ Pause")
-            .style(ButtonStyle::Secondary)
-            .disabled(!has_track || !is_playing),
-        CreateButton::new(PlayerButtonAction::Resume.custom_id())
-            .label("▶ Resume")
-            .style(ButtonStyle::Secondary)
-            .disabled(!has_track || !is_paused),
-        CreateButton::new(PlayerButtonAction::Skip.custom_id())
-            .label("⏭ Skip")
-            .style(ButtonStyle::Secondary)
-            .disabled(!has_track),
-        CreateButton::new(PlayerButtonAction::Shuffle.custom_id())
-            .label(shuffle_label)
-            .style(shuffle_style),
-    ])
-}
+    let can_stop = has_track || snap.queue_len > 0 || snap.voice_channel.is_some();
 
-fn build_navigation_row(snap: &SessionSnapshot, has_track: bool) -> CreateActionRow {
     let repeat_label = match snap.repeat_mode {
-        RepeatMode::Off => "🔁 Loop mode",
-        RepeatMode::Track => "🔂 Loop: Track",
-        RepeatMode::Queue => "🔁 Loop: Queue",
+        RepeatMode::Off => "🔁 Off",
+        RepeatMode::Track => "🔂 Track",
+        RepeatMode::Queue => "🔁 Queue",
     };
     let repeat_style = if snap.repeat_mode == RepeatMode::Off {
         ButtonStyle::Secondary
     } else {
         ButtonStyle::Success
     };
-    CreateActionRow::Buttons(vec![
-        CreateButton::new(PlayerButtonAction::SeekBack.custom_id())
-            .label("⏪ -10 Seconds")
-            .style(ButtonStyle::Secondary)
-            .disabled(!has_track),
+
+    let row1 = CreateActionRow::Buttons(vec![
         CreateButton::new(PlayerButtonAction::Previous.custom_id())
-            .label("⏮ Previous")
+            .label("⏮ Prev")
             .style(ButtonStyle::Secondary)
             .disabled(!snap.has_previous),
-        CreateButton::new(PlayerButtonAction::SeekForward.custom_id())
-            .label("⏩ +10 Seconds")
+        CreateButton::new(PlayerButtonAction::TogglePause.custom_id())
+            .label(if is_paused { "▶ Resume" } else { "⏸ Pause" })
+            .style(if is_paused {
+                ButtonStyle::Success
+            } else {
+                ButtonStyle::Primary
+            })
+            .disabled(!has_track),
+        CreateButton::new(PlayerButtonAction::Skip.custom_id())
+            .label("⏭ Skip")
+            .style(ButtonStyle::Secondary)
+            .disabled(!has_track),
+        CreateButton::new(PlayerButtonAction::Disconnect.custom_id())
+            .label("⏹ Stop")
+            .style(ButtonStyle::Danger)
+            .disabled(!can_stop),
+    ]);
+
+    let row2 = CreateActionRow::Buttons(vec![
+        CreateButton::new(PlayerButtonAction::VolumeDown.custom_id())
+            .label("🔉 -10%")
+            .style(ButtonStyle::Secondary)
+            .disabled(!has_track),
+        CreateButton::new(PlayerButtonAction::VolumeUp.custom_id())
+            .label("🔊 +10%")
             .style(ButtonStyle::Secondary)
             .disabled(!has_track),
         CreateButton::new(PlayerButtonAction::Repeat.custom_id())
             .label(repeat_label)
             .style(repeat_style),
-    ])
-}
-
-fn build_volume_row(snap: &SessionSnapshot, has_track: bool) -> CreateActionRow {
-    let vol_label = if snap.is_muted {
-        "🔇 Vol 0%".to_owned()
-    } else {
-        format!("🔊 Vol {}%", snap.volume)
-    };
-    let mute_label = if snap.is_muted {
-        "🔊 Unmute"
-    } else {
-        "🔇 Toggle mute"
-    };
-    let mute_style = if snap.is_muted {
-        ButtonStyle::Success
-    } else {
-        ButtonStyle::Secondary
-    };
-    CreateActionRow::Buttons(vec![
-        CreateButton::new(PlayerButtonAction::VolumeDown.custom_id())
-            .label("🔉 -10 Volume")
-            .style(ButtonStyle::Secondary)
-            .disabled(!has_track),
-        CreateButton::new(PlayerButtonAction::VolumeReset.custom_id())
-            .label(vol_label)
-            .style(ButtonStyle::Secondary)
-            .disabled(!has_track),
-        CreateButton::new(PlayerButtonAction::VolumeUp.custom_id())
-            .label("🔊 +10 Volume")
-            .style(ButtonStyle::Secondary)
-            .disabled(!has_track),
-        CreateButton::new(PlayerButtonAction::ToggleMute.custom_id())
-            .label(mute_label)
-            .style(mute_style)
-            .disabled(!has_track),
-    ])
-}
-
-fn build_utility_row(snap: &SessionSnapshot, has_track: bool) -> CreateActionRow {
-    let autoplay_label = if snap.autoplay {
-        "✨ Autoplay: On"
-    } else {
-        "✨ Autoplay"
-    };
-    CreateActionRow::Buttons(vec![
         CreateButton::new(PlayerButtonAction::QueuePage(1).custom_id())
-            .label(format!("📜 Next in queue ({})", snap.queue_len))
+            .label(format!("📜 Queue ({})", snap.queue_len))
             .style(ButtonStyle::Secondary),
-        CreateButton::new(PlayerButtonAction::TrackInfo.custom_id())
-            .label("ℹ️ Track info")
-            .style(ButtonStyle::Secondary)
-            .disabled(!has_track),
-        CreateButton::new(PlayerButtonAction::Autoplay.custom_id())
-            .label(autoplay_label)
-            .style(ButtonStyle::Primary),
-        CreateButton::new(PlayerButtonAction::Disconnect.custom_id())
-            .label("⏹ Disconnect")
-            .style(ButtonStyle::Danger),
-    ])
+    ]);
+
+    vec![row1, row2]
 }
 
 /// Builds a paginated Discord embed for `/mqueue view` and the `Next in queue` button.
@@ -519,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_now_playing_embed_and_four_by_four_panel() {
+    fn renders_now_playing_embed_and_minimal_two_by_four_panel() {
         let snap = sample_snap(true, true, false);
         let embed_json = serde_json::to_value(build_now_playing_embed(&snap)).expect("embed json");
         assert!(embed_json["title"]
@@ -527,21 +447,18 @@ mod tests {
             .expect("title")
             .contains("Paused"));
         let desc = embed_json["description"].as_str().expect("desc");
-        assert!(desc.contains("0:45"));
-        assert!(desc.contains("3:30"));
-        assert!(desc.contains("M A R I N"));
+        assert!(desc.contains("0:45 / 3:30"));
+        assert!(!desc.contains("M A R I N"));
 
         let rows = build_player_components(&snap);
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 2);
         for row in &rows {
             let row_json = serde_json::to_value(row).expect("row json");
             assert_eq!(row_json["components"].as_array().expect("buttons").len(), 4);
         }
 
         let first_row = serde_json::to_value(&rows[0]).expect("first row");
-        assert_eq!(first_row["components"][0]["disabled"], true); // Pause disabled while paused
-        assert_eq!(first_row["components"][1]["disabled"], false); // Resume enabled while paused
-        let second_row = serde_json::to_value(&rows[1]).expect("second row");
-        assert_eq!(second_row["components"][1]["disabled"], true); // Previous disabled when !has_prev
+        assert_eq!(first_row["components"][0]["disabled"], true); // Prev disabled when !has_prev
+        assert_eq!(first_row["components"][1]["label"], "▶ Resume"); // Smart toggle shows Resume while paused
     }
 }

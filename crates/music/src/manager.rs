@@ -313,7 +313,28 @@ impl<V: VoiceBackend> MusicManager<V> {
         if session.state != PlaybackState::Paused {
             return Err(MarinError::InvalidInput("playback is not paused".into()));
         }
-        self.voice.resume(guild_id).await?;
+        if let Err(err) = self.voice.resume(guild_id).await {
+            tracing::info!(%guild_id, pos_ms = session.position_ms, error = %err, "recovering paused stream");
+            if session.seek_recover_possible() {
+                if self
+                    .voice
+                    .seek(guild_id, session.position_ms)
+                    .await
+                    .is_err()
+                {
+                    if let Some(ref track) = session.current_track {
+                        let source = resolve_playable_source(track)?;
+                        self.voice
+                            .play(guild_id, source, session.volume, session.filter)
+                            .await?;
+                    } else {
+                        return Err(err);
+                    }
+                }
+            } else {
+                return Err(err);
+            }
+        }
         let now = Instant::now();
         session.started_at = Some(now);
         session.state = PlaybackState::Playing;
@@ -1101,5 +1122,44 @@ mod tests {
         assert_eq!(back, 0);
         let capped = manager.seek_relative(g, 999_000).await.expect("cap");
         assert_eq!(capped, 179_000);
+    }
+
+    #[tokio::test]
+    async fn resume_recovers_stream_when_backend_handle_dropped_while_paused() {
+        let voice = Arc::new(MockVoiceBackend::new());
+        let metrics = Arc::new(BotMetrics::new("0.1.0-test"));
+        let manager = MusicManager::new(
+            Arc::clone(&voice),
+            metrics,
+            test_playback_config(false, 60, 10),
+            fast_policy(2),
+        );
+        let g = GuildId::from(99);
+        manager.join(g, ChannelId::from(990)).await.expect("join");
+        let track = make_track(
+            "Long Song",
+            "https://example.com/long.mp3",
+            TrackSourceKind::DirectUrl,
+            true,
+        );
+        manager.play_now(g, track).await.expect("play");
+        manager.seek(g, 25_000).await.expect("seek");
+        manager.pause(g).await.expect("pause");
+        // Simulate remote CDN closing socket while paused by stopping backend handle.
+        voice.stop(g).await.expect("simulate drop");
+        manager.resume(g).await.expect("resume recovers");
+        assert_eq!(
+            manager.snapshot(g).await.expect("snap").state,
+            PlaybackState::Playing
+        );
+        // Verify seek fallback ran against the saved position.
+        assert_eq!(
+            voice
+                .guild_state(g)
+                .await
+                .expect("voice state")
+                .last_seek_ms,
+            25_000
+        );
     }
 }

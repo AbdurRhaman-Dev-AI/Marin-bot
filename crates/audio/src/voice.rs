@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
 use marin_common::{ChannelId, GuildId, MarinError};
 use serenity::model::id::{ChannelId as SerenityChannelId, GuildId as SerenityGuildId};
-use songbird::tracks::{TrackHandle, TrackState};
+use songbird::tracks::{PlayMode, TrackHandle, TrackState};
 use songbird::{Event, EventContext, EventHandler as SongbirdEventHandler, Songbird, TrackEvent};
 use tokio::sync::{mpsc, Mutex};
 
@@ -70,12 +70,16 @@ struct TrackEndNotifier {
     guild_id: GuildId,
     generation: u64,
     generations: Arc<DashMap<GuildId, u64>>,
+    paused_at: Arc<DashMap<GuildId, Instant>>,
     tx: mpsc::Sender<GuildId>,
 }
 
 #[async_trait]
 impl SongbirdEventHandler for TrackEndNotifier {
     async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+        if self.paused_at.contains_key(&self.guild_id) {
+            return None;
+        }
         let current = self.generations.get(&self.guild_id).map(|g| *g);
         if current == Some(self.generation) {
             let _ = self.tx.try_send(self.guild_id);
@@ -108,6 +112,7 @@ pub struct SongbirdVoiceBackend {
     tracks: DashMap<GuildId, TrackHandle>,
     active_sources: DashMap<GuildId, (PlayableSource, u8, AudioFilterConfig)>,
     play_generations: Arc<DashMap<GuildId, u64>>,
+    paused_at: Arc<DashMap<GuildId, Instant>>,
     track_end_tx: Option<mpsc::Sender<GuildId>>,
 }
 
@@ -121,6 +126,7 @@ impl SongbirdVoiceBackend {
             tracks: DashMap::new(),
             active_sources: DashMap::new(),
             play_generations: Arc::new(DashMap::new()),
+            paused_at: Arc::new(DashMap::new()),
             track_end_tx: None,
         })
     }
@@ -162,6 +168,7 @@ impl VoiceBackend for SongbirdVoiceBackend {
 
     async fn leave(&self, guild_id: GuildId) -> Result<(), MarinError> {
         self.play_generations.remove(&guild_id);
+        self.paused_at.remove(&guild_id);
         self.active_sources.remove(&guild_id);
         let s_guild = SerenityGuildId::new(guild_id.get());
         if let Some((_, handle)) = self.tracks.remove(&guild_id) {
@@ -203,10 +210,12 @@ impl VoiceBackend for SongbirdVoiceBackend {
                     guild_id,
                     generation,
                     generations: Arc::clone(&self.play_generations),
+                    paused_at: Arc::clone(&self.paused_at),
                     tx: tx.clone(),
                 },
             );
         }
+        self.paused_at.remove(&guild_id);
         self.active_sources
             .insert(guild_id, (source, volume, filter));
         self.tracks.insert(guild_id, handle);
@@ -218,23 +227,44 @@ impl VoiceBackend for SongbirdVoiceBackend {
             .tracks
             .get(&guild_id)
             .ok_or_else(|| MarinError::NotFound("no active track".into()))?;
-        handle
-            .pause()
-            .map_err(|err| MarinError::VoiceConnection(format!("pause failed: {err}")))
+        self.paused_at.insert(guild_id, Instant::now());
+        handle.pause().map_err(|err| {
+            self.paused_at.remove(&guild_id);
+            MarinError::VoiceConnection(format!("pause failed: {err}"))
+        })
     }
 
     async fn resume(&self, guild_id: GuildId) -> Result<(), MarinError> {
+        let paused_duration = self.paused_at.remove(&guild_id).map(|(_, t)| t.elapsed());
+        let is_http_source = self
+            .active_sources
+            .get(&guild_id)
+            .is_some_and(|entry| matches!(entry.0, PlayableSource::HttpUrl(_)));
+        if is_http_source && paused_duration.is_some_and(|d| d >= Duration::from_secs(15)) {
+            return Err(MarinError::VoiceConnection(
+                "HTTP stream paused long enough that remote socket may be closed; re-syncing"
+                    .into(),
+            ));
+        }
+
         let handle = self
             .tracks
             .get(&guild_id)
+            .map(|entry| entry.clone())
             .ok_or_else(|| MarinError::NotFound("no active track".into()))?;
-        handle
-            .play()
-            .map_err(|err| MarinError::VoiceConnection(format!("resume failed: {err}")))
+        match handle.get_info().await {
+            Ok(state) if matches!(state.playing, PlayMode::Pause | PlayMode::Play) => handle
+                .play()
+                .map_err(|err| MarinError::VoiceConnection(format!("resume failed: {err}"))),
+            _ => Err(MarinError::VoiceConnection(
+                "stream ended while paused; recovering at saved position".into(),
+            )),
+        }
     }
 
     async fn stop(&self, guild_id: GuildId) -> Result<(), MarinError> {
         let _ = self.bump_generation(guild_id);
+        self.paused_at.remove(&guild_id);
         self.active_sources.remove(&guild_id);
         if let Some((_, handle)) = self.tracks.remove(&guild_id) {
             let _ = handle.stop();
@@ -302,6 +332,7 @@ impl VoiceBackend for SongbirdVoiceBackend {
                     guild_id,
                     generation,
                     generations: Arc::clone(&self.play_generations),
+                    paused_at: Arc::clone(&self.paused_at),
                     tx: tx.clone(),
                 },
             );
@@ -426,6 +457,11 @@ impl VoiceBackend for MockVoiceBackend {
         let entry = guard
             .get_mut(&guild_id)
             .ok_or_else(|| MarinError::NotFound("no active track".into()))?;
+        if entry.last_source.is_none() {
+            return Err(MarinError::VoiceConnection(
+                "simulated stream drop while paused".into(),
+            ));
+        }
         entry.paused = false;
         Ok(())
     }

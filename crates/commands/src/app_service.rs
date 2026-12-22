@@ -109,6 +109,7 @@ pub struct MarinApp<V: VoiceBackend, S: DataStore> {
     votes: VoteManager,
     playback_config: PlaybackConfig,
     player_messages: DashMap<GuildId, (ChannelId, MessageId)>,
+    settings_cache: DashMap<GuildId, GuildSettingsDoc>,
 }
 
 impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
@@ -131,6 +132,7 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
             votes: VoteManager::new(),
             playback_config,
             player_messages: DashMap::new(),
+            settings_cache: DashMap::new(),
         }
     }
 
@@ -159,16 +161,21 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
         self.player_messages.remove(&guild_id);
     }
 
-    /// Loads the guild's persisted settings or returns defaults.
+    /// Loads the guild's persisted settings (cached in memory to eliminate per-click DB lag).
     pub async fn guild_settings(&self, guild_id: GuildId) -> GuildSettingsDoc {
-        match self.store.get_guild_settings(guild_id).await {
+        if let Some(cached) = self.settings_cache.get(&guild_id) {
+            return cached.clone();
+        }
+        let resolved = match self.store.get_guild_settings(guild_id).await {
             Ok(Some(doc)) => doc,
             _ => GuildSettingsDoc::defaults(
                 guild_id.get(),
                 self.playback_config.default_volume,
                 self.playback_config.default_locale,
             ),
-        }
+        };
+        self.settings_cache.insert(guild_id, resolved.clone());
+        resolved
     }
 
     /// Executes a slash command and returns a [`RichReply`].
@@ -903,6 +910,7 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
         settings.autoplay = enabled;
         settings.updated_at = Utc::now();
         let _ = self.store.upsert_guild_settings(&settings).await;
+        self.settings_cache.insert(guild_id, settings);
         Ok(RichReply::info(
             "Autoplay",
             format!(
@@ -1185,6 +1193,7 @@ impl<V: VoiceBackend, S: DataStore> MarinApp<V, S> {
         settings.dj_role_id = role_id;
         settings.updated_at = Utc::now();
         self.store.upsert_guild_settings(&settings).await?;
+        self.settings_cache.insert(guild_id, settings);
 
         let msg = role_id.map_or_else(
             || "Cleared the DJ role for this server.".to_owned(),

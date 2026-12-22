@@ -208,12 +208,14 @@ impl<S: DataStore + 'static> MarinEventHandler<S> {
             "button interaction received"
         );
 
-        let is_ephemeral_view =
-            comp.data.custom_id.starts_with("marin:queue:") || comp.data.custom_id == "marin:info";
-        let deferred = if is_ephemeral_view {
-            false
-        } else {
+        let needs_defer = matches!(
+            comp.data.custom_id.as_str(),
+            "marin:skip" | "marin:prev" | "marin:seek_back" | "marin:seek_fwd"
+        );
+        let deferred = if needs_defer {
             comp.defer(&ctx.http).await.is_ok()
+        } else {
+            false
         };
 
         let is_admin = comp
